@@ -1,7 +1,6 @@
 # frozen_string_literal: true
 require 'sketchup.rb'
 require 'tmpdir'
-require 'json'
 require 'base64'
 require 'cgi'
 
@@ -30,7 +29,7 @@ module Laprafal
         $ErrorActionPreference = 'Stop'
         try {
           $exe = (Get-Command git.exe -CommandType Application | Select-Object -First 1).Source
-          $gitArgs = @(ConvertFrom-Json -InputObject $env:DRAFTTOOL_GIT_ARGS)
+          $gitArgs = [string]$env:DRAFTTOOL_GIT_ARGS
           $p = Start-Process -FilePath $exe -ArgumentList $gitArgs -WorkingDirectory $env:DRAFTTOOL_GIT_ROOT -RedirectStandardOutput $env:DRAFTTOOL_GIT_OUT -RedirectStandardError $env:DRAFTTOOL_GIT_ERR -WindowStyle Hidden -Wait -PassThru
           exit $p.ExitCode
         } catch {
@@ -44,7 +43,7 @@ module Laprafal
         err = File.join(dir, 'stderr.txt')
         env = {
           'GIT_TERMINAL_PROMPT' => '0',
-          'DRAFTTOOL_GIT_ARGS' => JSON.generate(git_args),
+          'DRAFTTOOL_GIT_ARGS' => git_args.join(' '),
           'DRAFTTOOL_GIT_ROOT' => File.expand_path(ROOT),
           'DRAFTTOOL_GIT_OUT' => out,
           'DRAFTTOOL_GIT_ERR' => err
