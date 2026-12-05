@@ -1,7 +1,7 @@
 # frozen_string_literal: true
 
 def self.version
-  '0.0.6-dev'
+  '0.0.7-dev'
 end
 
 def self.preview?(entity)
@@ -242,7 +242,7 @@ end
 
 
 # Top-view silhouette extraction with nested instance discovery and section clipping.
-# Sample triangle coverage with a depth buffer, then vectorize boundaries.
+# Sample visible geometry with native ray tests, then vectorize boundaries.
 def self.furniture_outlines(model, z, step, wall_keys)
   started = Process.clock_gettime(Process::CLOCK_MONOTONIC)
   roots = []
@@ -252,21 +252,50 @@ def self.furniture_outlines(model, z, step, wall_keys)
   return [[], summary + "\nNie znaleziono wyposażenia poniżej przekroju."] if roots.empty?
   bounds = Geom::BoundingBox.new
   roots.each { |r| bounds.add(r[:bounds]) }
-  # Bound memory and work; disclose effective resolution if coarsened.
-  step = [step, bounds.width.to_f/600.0, bounds.height.to_f/600.0].max
+  # Use SketchUp's native picking engine instead of expanding millions
+  # of faces/edges. Start below the cut so geometry above it cannot occlude.
+  # Limit the grid and disclose the actual resolution.
+  width = bounds.width.to_f
+  height = bounds.height.to_f
+  step = [step, width/350.0, height/350.0, Math.sqrt(width*height/30_000.0)].max
   x0 = bounds.min.x.to_f - step
   y0 = bounds.min.y.to_f - step
-  w = (bounds.width.to_f/step).ceil + 3
-  h = (bounds.height.to_f/step).ceil + 3
+  w = (width/step).ceil + 3
+  h = (height/step).ceil + 3
   labels = Array.new(w*h, 0)
-  depths = Array.new(w*h, -Float::INFINITY)
-  stats = {faces: 0, triangles: 0, samples: 0, visited: 0}
+  candidates = {}
   roots.each_with_index do |root,i|
-    project_faces(model, root[:entities], root[:transform], root[:path], stats, root[:direct]) do |a,b,c|
-      clipped = clip_triangle([a,b,c],z)
-      (1...clipped.length-1).each do |j|
-        raster_triangle(clipped[0],clipped[j],clipped[j+1], i+1, x0,y0,step,w,h,labels,depths,stats)
+    candidates[root[:path].map(&:persistent_id)] = i+1
+  end
+  seen_labels = {}
+  hits = 0
+  sampled = 0
+  down = Geom::Vector3d.new(0,0,-1)
+  (0...h).each do |iy|
+    (0...w).each do |ix|
+      x = x0+(ix+0.5)*step
+      y = y0+(iy+0.5)*step
+      sampled += 1
+      hit = model.raytest([Geom::Point3d.new(x,y,z-0.1.mm),down], true)
+      next unless hit
+      point, path = hit
+      next unless point.z.to_f <= z
+      next unless path && !path.empty?
+      hits += 1
+      key = []
+      label = nil
+      path.each do |e|
+        break unless e.is_a?(Sketchup::Group) || e.is_a?(Sketchup::ComponentInstance)
+        key << e.persistent_id
+        label = candidates[key]
+        break if label
       end
+      next unless label
+      labels[iy*w+ix] = label
+      seen_labels[label] = true
+    end
+    if Process.clock_gettime(Process::CLOCK_MONOTONIC)-started > 25
+      return [[], summary + "\nPrzerwano próbkowanie po 25 s (#{sampled} promieni). Zwiększ krok próbkowania, np. do 30–50 mm."]
     end
   end
   chains = grid_boundaries(labels,w,h)
@@ -282,10 +311,10 @@ def self.furniture_outlines(model, z, step, wall_keys)
     end
   end
   elapsed = Process.clock_gettime(Process::CLOCK_MONOTONIC)-started
-  [outlines, summary + "\nObiekty wyposażenia: #{roots.length}\nPowierzchnie wyposażenia: #{stats[:faces]}\nTrójkąty wyposażenia: #{stats[:triangles]}\nRzeczywista dokładność próbkowania: #{(step*25.4).round(2)} mm\nOdcinki obrysów wyposażenia: #{outlines.length}\nCzas analizy wyposażenia: #{elapsed.round(3)} s"]
+  [outlines, summary + "\nObiekty wyposażenia: #{roots.length}\nObiekty faktycznie trafione: #{seen_labels.length}\nPromienie: #{sampled} | trafienia: #{hits}\nRzeczywista dokładność próbkowania: #{(step*25.4).round(2)} mm\nOdcinki obrysów wyposażenia: #{outlines.length}\nCzas analizy wyposażenia: #{elapsed.round(3)} s"]
 rescue RuntimeError => e
   raise unless e.message.start_with?('Limit wyposażenia:')
-  [[], e.message + ' (tylko przekrój i kreskowanie)']
+  [[], (defined?(summary) && summary ? summary + "\n" : '') + e.message + ' (tylko przekrój i kreskowanie)']
 end
 
 # Traverse mixed-height containers; keep complete below-cut instances as
@@ -329,83 +358,6 @@ def self.collect_furniture(model, entities, transform, path, z, wall_keys, roots
         # they often represent the building shell or floor.
       else
         roots << {entities: children, transform: tr, path: ep, bounds: bb, direct: false}
-      end
-    end
-  end
-end
-
-# Clip a world-space triangle against the retained half-space z <= cut.
-def self.clip_triangle(vertices,z)
-  result = []
-  vertices.each_with_index do |a,i|
-    b = vertices[(i+1)%vertices.length]
-    inside_a = a[2] <= z
-    inside_b = b[2] <= z
-    result << a if inside_a
-    if inside_a != inside_b
-      t = (z-a[2])/(b[2]-a[2])
-      result << [a[0]+(b[0]-a[0])*t,a[1]+(b[1]-a[1])*t,z]
-    end
-  end
-  result
-end
-
-def self.project_faces(model, entities, transform, path, stats, direct=false, &block)
-  entities.each do |e|
-    stats[:visited] += 1
-    raise 'Limit wyposażenia: zbyt wiele elementów' if stats[:visited] > 1_000_000
-    group = e.is_a?(Sketchup::Group) || e.is_a?(Sketchup::ComponentInstance)
-    next unless group || e.is_a?(Sketchup::Face)
-    next if e.hidden? || preview?(e)
-    ep = path + [e]
-    next unless model.drawing_element_visible?(ep)
-    if group
-      next if direct
-      project_faces(model,e.definition.entities,transform*e.transformation,ep,stats,false,&block)
-    else
-      stats[:faces] += 1
-      mesh = e.mesh(0)
-      points = mesh.points.map do |p|
-        v = p.transform(transform)
-        [v.x.to_f,v.y.to_f,v.z.to_f]
-      end
-      mesh.polygons.each do |poly|
-        ids = poly.map { |i| i.abs-1 }
-        next if ids.length < 3
-        (1...ids.length-1).each do |i|
-          stats[:triangles] += 1
-          raise 'Limit wyposażenia: zbyt wiele trójkątów' if stats[:triangles] > 400_000
-          block.call(points[ids[0]],points[ids[i]],points[ids[i+1]])
-        end
-      end
-    end
-  end
-end
-
-def self.raster_triangle(a,b,c,label,x0,y0,step,w,h,labels,depths,stats)
-  ax,ay,az = a; bx,by,bz = b; cx,cy,cz = c
-  den = (by-cy)*(ax-cx)+(cx-bx)*(ay-cy)
-  return if den.abs < 1e-10
-  xmin = [0,(([ax,bx,cx].min-x0)/step-0.5).ceil].max
-  xmax = [w-1,(([ax,bx,cx].max-x0)/step-0.5).floor].min
-  ymin = [0,(([ay,by,cy].min-y0)/step-0.5).ceil].max
-  ymax = [h-1,(([ay,by,cy].max-y0)/step-0.5).floor].min
-  return if xmin>xmax || ymin>ymax
-  stats[:samples] += (xmax-xmin+1)*(ymax-ymin+1)
-  raise 'Limit wyposażenia: zbyt wiele próbek' if stats[:samples] > 15_000_000
-  (ymin..ymax).each do |iy|
-    y = y0+(iy+0.5)*step
-    (xmin..xmax).each do |ix|
-      x = x0+(ix+0.5)*step
-      u = ((by-cy)*(x-cx)+(cx-bx)*(y-cy))/den
-      v = ((cy-ay)*(x-cx)+(ax-cx)*(y-cy))/den
-      t = 1-u-v
-      next if u < -1e-8 || v < -1e-8 || t < -1e-8
-      zz = u*az+v*bz+t*cz
-      idx = iy*w+ix
-      if zz > depths[idx]
-        depths[idx] = zz
-        labels[idx] = label
       end
     end
   end
