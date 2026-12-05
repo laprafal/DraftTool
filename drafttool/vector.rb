@@ -76,7 +76,7 @@ def self.save_filtered_copy(model,path,omitted)
   end
 end
 
-def self.native_vector_test(model,z,omitted=[],keep_copy=false)
+def self.native_vector_test(model,z,omitted=[],keep_copy=false,hatch=[],hatch_warning=nil)
   require 'tmpdir'
   return 'API LayOut nie jest dostępne w tej instalacji.' unless defined?(Layout::SketchUpModel)
   if model.entities.grep(Sketchup::Group).any? { |g| preview?(g) && model.drawing_element_visible?([g]) }
@@ -168,8 +168,10 @@ def self.native_vector_test(model,z,omitted=[],keep_copy=false)
   Laprafal::DraftToolDiagnostics.write(report.join("\n"))
   return 'Nie wygenerowano odcinków. Szczegóły w diagnostyce.' if lines.empty?
   return 'Limit 50 000 odcinków – podgląd zablokowany. Zmniejsz zakres lub ustaw limit powierzchni.' if lines.length > 50_000
-  count = draw_preview(model,lines,z,[])
-  "Rzut gotowy: #{count} krawędzi.\nPominięte ciężkie obiekty: #{omitted.length}.\nCzas: #{(Process.clock_gettime(Process::CLOCK_MONOTONIC)-started).round(1)} s.\nPodgląd po prawej stronie modelu."
+  count = draw_preview(model,lines,z,hatch)
+  result = "Rzut gotowy: #{count} krawędzi.\nKreskowanie: #{hatch.length} odcinków.\nPominięte ciężkie obiekty: #{omitted.length}.\nCzas renderowania: #{(Process.clock_gettime(Process::CLOCK_MONOTONIC)-started).round(1)} s.\nPodgląd po prawej stronie modelu."
+  result += "\n#{hatch_warning}" if hatch_warning
+  result
 rescue StandardError, ScriptError => e
   Laprafal::DraftToolDiagnostics.write("WEKTORY BŁĄD #{e.full_message}")
   "Test wektorów nie powiódł się: #{e.class}: #{e.message}\n#{Array(e.backtrace).first(5).join("\n")}"
