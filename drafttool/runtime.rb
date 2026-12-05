@@ -1,7 +1,7 @@
 # frozen_string_literal: true
 
 def self.version
-  '0.0.18-dev'
+  '0.0.19-dev'
 end
 
 def self.preview?(entity)
@@ -838,6 +838,14 @@ def self.native_vector_test(model,z,omitted=[])
     path = File.join(dir,'source.skp')
     Laprafal::DraftToolDiagnostics.write('WEKTORY START zapisu kopii SKP')
     return 'Nie udało się zapisać kopii testowej.' unless save_filtered_copy(model,path,omitted)
+    # Retain exactly one diagnostic copy, independent of the temporary
+    # renderer directory. Never overwrite or save the source project.
+    require 'fileutils'
+    debug_dir = File.join(ENV['LOCALAPPDATA'] || Dir.tmpdir, 'DraftTool', 'logs')
+    FileUtils.mkdir_p(debug_dir)
+    debug_path = File.join(debug_dir, 'render-source.skp')
+    FileUtils.cp(path,debug_path)
+    Laprafal::DraftToolDiagnostics.write("KOPIA DIAGNOSTYCZNA | #{debug_path}")
     Laprafal::DraftToolDiagnostics.write('WEKTORY OK zapis kopii SKP; START tworzenia viewportu')
     saved = Process.clock_gettime(Process::CLOCK_MONOTONIC)
     viewport = Layout::SketchUpModel.new(path, Geom::Bounds2d.new(0,0,10,10))
@@ -869,7 +877,8 @@ def self.native_vector_test(model,z,omitted=[])
     report = ["DraftTool #{version} – test wektorów natywnych",
               "Zapis kopii: #{(saved-started).round(3)} s",
               "Przygotowanie i render wektorowy: #{(rendered-saved).round(3)} s",
-              "Błąd kalibracji na papierze: #{error.round(8)}"]
+              "Błąd kalibracji na papierze: #{error.round(8)}",
+              "Kopia diagnostyczna: %LOCALAPPDATA%/DraftTool/logs/render-source.skp"]
     if scale_x > 1e-8 && scale_y > 1e-8 && det.abs > 1e-12 &&
        (scale_x-scale_y).abs/[scale_x,scale_y].max < 0.001 &&
        (ax*bx+ay*by).abs/(scale_x*scale_y) < 0.001 &&
