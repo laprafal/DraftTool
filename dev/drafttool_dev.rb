@@ -1,7 +1,6 @@
 # frozen_string_literal: true
 require 'sketchup.rb'
 require 'tmpdir'
-require 'base64'
 require 'cgi'
 
 module Laprafal
@@ -18,42 +17,45 @@ module Laprafal
       puts "[DraftTool] #{entry}"
     end
 
-    # SketchUp on Windows can lose Open3 pipe output. PowerShell owns
-    # the redirection instead, and Ruby reads the files after exit.
+    # Git for Windows Bash writes stdout/stderr to files rather than
+    # relying on pipes from the embedded SketchUp Ruby process.
     def git(*args)
-      git_args = ['-c', 'http.lowSpeedLimit=1000', '-c', 'http.lowSpeedTime=15', *args]
-      unless git_args.all? { |arg| arg.match?(/\A[A-Za-z0-9._=:\/-]+\z/) }
-        raise 'Unsupported Git argument'
-      end
-      script = <<~'PS'
-        $ErrorActionPreference = 'Stop'
-        try {
-          $exe = (Get-Command git.exe -CommandType Application | Select-Object -First 1).Source
-          $gitArgs = [string]$env:DRAFTTOOL_GIT_ARGS
-          $p = Start-Process -FilePath $exe -ArgumentList $gitArgs -WorkingDirectory $env:DRAFTTOOL_GIT_ROOT -RedirectStandardOutput $env:DRAFTTOOL_GIT_OUT -RedirectStandardError $env:DRAFTTOOL_GIT_ERR -WindowStyle Hidden -Wait -PassThru
-          exit $p.ExitCode
-        } catch {
-          [IO.File]::AppendAllText($env:DRAFTTOOL_GIT_ERR, $_.ToString())
-          exit 125
-        }
-      PS
-      encoded = Base64.strict_encode64(script.encode('UTF-16LE'))
+      bash_config = File.join(__dir__, 'drafttool_dev_bash.txt')
+      raise 'Git Bash path not configured. Run install-dev.sh in Git Bash.' unless File.file?(bash_config)
+      bash = File.read(bash_config, encoding: 'UTF-8').strip
+      raise "Git Bash not found: #{bash}" unless File.file?(bash)
+      script = <<~'SH'
+        #!/usr/bin/env bash
+        export PATH="/mingw64/bin:/mingw32/bin:/clangarm64/bin:/usr/bin:$PATH"
+        root=$(cygpath -u "$DRAFTTOOL_GIT_ROOT") || exit 125
+        out=$(cygpath -u "$DRAFTTOOL_GIT_OUT") || exit 125
+        err=$(cygpath -u "$DRAFTTOOL_GIT_ERR") || exit 125
+        code=$(cygpath -u "$DRAFTTOOL_GIT_CODE") || exit 125
+        git -C "$root" -c http.lowSpeedLimit=1000 -c http.lowSpeedTime=15 "$@" >"$out" 2>"$err"
+        result=$?
+        printf '%s\n' "$result" >"$code"
+        exit "$result"
+      SH
       Dir.mktmpdir('drafttool-git-') do |dir|
+        runner = File.join(dir, 'git-run.sh')
         out = File.join(dir, 'stdout.txt')
         err = File.join(dir, 'stderr.txt')
+        code = File.join(dir, 'exit.txt')
+        File.binwrite(runner, script)
         env = {
           'GIT_TERMINAL_PROMPT' => '0',
-          'DRAFTTOOL_GIT_ARGS' => git_args.join(' '),
           'DRAFTTOOL_GIT_ROOT' => File.expand_path(ROOT),
           'DRAFTTOOL_GIT_OUT' => out,
-          'DRAFTTOOL_GIT_ERR' => err
+          'DRAFTTOOL_GIT_ERR' => err,
+          'DRAFTTOOL_GIT_CODE' => code
         }
-        ok = system(env, 'powershell.exe', '-NoLogo', '-NoProfile',
-                    '-NonInteractive', '-WindowStyle', 'Hidden',
-                    '-EncodedCommand', encoded)
+        ok = system(env, bash, '--noprofile', '--norc', runner, *args)
         output = File.file?(out) ? File.binread(out).force_encoding('UTF-8').scrub.strip : ''
         error = File.file?(err) ? File.binread(err).force_encoding('UTF-8').scrub.strip : ''
-        raise "Git #{args.first} failed: #{error}\n#{output}" unless ok
+        exit_code = File.file?(code) ? File.read(code).strip : 'missing'
+        unless ok && exit_code == '0'
+          raise "Git #{args.first} failed (exit #{exit_code}): #{error}\n#{output}"
+        end
         if args.first == 'rev-parse' && output.empty?
           raise 'Git returned no commit identifier'
         end
