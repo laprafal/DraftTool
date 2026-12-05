@@ -17,9 +17,9 @@ module Laprafal
       # Logging still works if the console cannot be opened automatically.
     end
 
-    def write(message)
+    def write(message, console: true)
       timestamp = Time.now.strftime('%H:%M:%S.%L')
-      puts "[DraftTool #{timestamp}] #{message}"
+      puts "[DraftTool #{timestamp}] #{message}" if console && !message.start_with?('AUDYT START', 'AUDYT OK', 'PRZEKRÓJ START', 'PRZEKRÓJ OK')
       path = log_path
       FileUtils.mkdir_p(File.dirname(path))
       # Keep the last run after a crash, but bound long-term disk usage.
@@ -105,7 +105,11 @@ module Laprafal
         "Policzone obiekty główne: #{rows.length}; definicje: #{memo.length}",
         "Liczby obejmują również ukrytą geometrię wewnątrz definicji; to szacunek górny, nie dowód przyczyny awarii.",
         (failure ? "Wynik częściowy: #{failure}" : "Audyt zakończony." )].join("\n")
-      write(report)
+      write(report, console: false)
+      top = ranked.first(10).each_with_index.map { |(f,e,n),i| "#{i+1}. #{n} | #{f} pow. | #{e} kraw." }
+      puts "[DraftTool] TOP 10 – #{rows.length} obiektów, #{memo.length} definicji (również ukryta geometria wewnętrzna)"
+      puts top
+      puts "[DraftTool] Wynik częściowy: #{failure}" if failure
       report
     end
 
