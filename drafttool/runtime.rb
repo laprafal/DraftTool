@@ -1,7 +1,7 @@
 # frozen_string_literal: true
 
 def self.version
-  '0.0.14-dev'
+  '0.0.15-dev'
 end
 
 def self.preview?(entity)
@@ -25,15 +25,31 @@ def self.smoke_test
   selected = model.selection.to_a.select { |e| !preview?(e) && (e.is_a?(Sketchup::Face) || e.is_a?(Sketchup::Group) || e.is_a?(Sketchup::ComponentInstance)) }
   choices = ['Geometria luzem', 'Zaznaczone ściany', 'Brak']
   default = choices[0]
-  input = UI.inputbox(['Źródło kreskowania ścian', 'Rozstaw kreskowania (mm)', 'Obrysy wyposażenia', 'Dokładność próbkowania (mm)', 'Metoda obrysów'], [default, 70.0, 'Tak', 10.0, 'Wektory natywne – test'], [choices.join('|'), '', 'Tak|Nie', '', 'Wektory natywne – test|Proxy – przelicz|Proxy – użyj ostatnich|Poprzedni algorytm'], 'DraftTool – rzut techniczny')
+  input = UI.inputbox(['Źródło kreskowania ścian', 'Rozstaw kreskowania (mm)', 'Obrysy wyposażenia', 'Dokładność próbkowania (mm)', 'Metoda obrysów'], [default, 70.0, 'Tak', 10.0, 'Wektory – pomiń ciężkie'], [choices.join('|'), '', 'Tak|Nie', '', 'Wektory – pomiń ciężkie|Wektory natywne – test|Proxy – przelicz|Proxy – użyj ostatnich|Poprzedni algorytm'], 'DraftTool – rzut techniczny')
   return 'Anulowano.' unless input
   mode, spacing, furniture, sampling, outline_method = input
   diagnostic = Laprafal::DraftToolDiagnostics
   diagnostic.start(model, outline_method)
-  diagnostic.audit(model)
+  audit = diagnostic.audit(model, structured: true)
+  omitted = []
+  if outline_method == 'Wektory – pomiń ciężkie'
+    return 'Audyt niekompletny – filtrowanie przerwane, model bez zmian.' if audit[:failure]
+    answer = UI.inputbox(['Limit powierzchni na obiekt (0 = bez limitu)'], [20000], 'DraftTool – filtr ciężkich komponentów')
+    return 'Anulowano.' unless answer
+    limit = answer.first.to_i
+    return 'Limit nie może być ujemny.' if limit < 0
+    omitted = audit[:objects].select { |obj| limit > 0 && obj[:faces] > limit }.sort_by { |obj| -obj[:faces] }
+    diagnostic.write("FILTR | limit #{limit} pow. | pominiętych #{omitted.length} / #{audit[:objects].length}")
+    omitted.each { |obj| diagnostic.write("POMINIĘTY #{obj[:name]} | #{obj[:faces]} pow. | #{obj[:edges]} kraw.") }
+    if omitted.any?
+      list = omitted.first(15).map { |obj| "#{obj[:name]} – #{obj[:faces]} pow." }.join("\n")
+      list += "\n... oraz #{omitted.length-15} kolejnych; pełna lista w konsoli." if omitted.length > 15
+      return 'Anulowano filtrowanie.' unless UI.messagebox("Pominąć #{omitted.length} ciężkich obiektów tylko w kopii do renderowania?\n\n#{list}\n\nUwaga: pomijamy całe grupy główne, także ich lekkie części. Oryginał zostanie przywrócony.", MB_YESNO) == IDYES
+    end
+  end
   diagnostic.write("START generowania | przekrój #{(z*25.4).round(2)} mm")
-  if outline_method == 'Wektory natywne – test'
-    result = native_vector_test(model,z)
+  if ['Wektory natywne – test','Wektory – pomiń ciężkie'].include?(outline_method)
+    result = native_vector_test(model,z,omitted)
     diagnostic.write(result)
     return result
   end
@@ -732,7 +748,35 @@ end
 
 # Isolated feasibility test: use LayOut's documented exploded vector output.
 # Save only a temporary SKP copy; do not alter camera, styles, or source geometry.
-def self.native_vector_test(model,z)
+# Temporary visibility change only during saving; no original geometry deleted.
+def self.save_filtered_copy(model,path,omitted)
+  return model.save_copy(path) if omitted.empty?
+  entities = omitted.map { |obj| obj[:entity] }
+  raise 'Stan obiektów zmienił się po audycie.' unless entities.all? { |e| e.valid? && !e.hidden? }
+  pids = entities.map(&:persistent_id)
+  opened = model.start_operation('DraftTool – tymczasowy filtr kopii',true)
+  raise 'Nie udało się otworzyć operacji filtrowania.' unless opened
+  begin
+    entities.each { |e| e.hidden = true }
+    model.save_copy(path)
+  ensure
+    begin
+      model.abort_operation
+    ensure
+      # Check restoration even if saving or undo failed.
+      pids.each do |pid|
+        e = model.find_entity_by_persistent_id(pid)
+        e.hidden = false if e && e.valid? && e.hidden?
+      end
+      unless pids.all? { |pid| e = model.find_entity_by_persistent_id(pid); e && e.valid? && !e.hidden? }
+        raise 'Nie udało się przywrócić widoczności wszystkich obiektów. Sprawdź model.'
+      end
+      Laprafal::DraftToolDiagnostics.write('FILTR OK – przywrócono widoczność oryginału')
+    end
+  end
+end
+
+def self.native_vector_test(model,z,omitted=[])
   require 'tmpdir'
   return 'API LayOut nie jest dostępne w tej instalacji.' unless defined?(Layout::SketchUpModel)
   if model.entities.grep(Sketchup::Group).any? { |g| preview?(g) && model.drawing_element_visible?([g]) }
@@ -744,7 +788,7 @@ def self.native_vector_test(model,z)
   Dir.mktmpdir('drafttool-vector-') do |dir|
     path = File.join(dir,'source.skp')
     Laprafal::DraftToolDiagnostics.write('WEKTORY START zapisu kopii SKP')
-    return 'Nie udało się zapisać kopii testowej.' unless model.save_copy(path)
+    return 'Nie udało się zapisać kopii testowej.' unless save_filtered_copy(model,path,omitted)
     Laprafal::DraftToolDiagnostics.write('WEKTORY OK zapis kopii SKP; START tworzenia viewportu')
     saved = Process.clock_gettime(Process::CLOCK_MONOTONIC)
     viewport = Layout::SketchUpModel.new(path, Geom::Bounds2d.new(0,0,10,10))
@@ -810,6 +854,7 @@ def self.native_vector_test(model,z)
     # Release references before the temporary SKP is removed.
     exploded = viewport = nil
   end
+  report << "Pominięte obiekty: #{omitted.length} (#{omitted.sum { |obj| obj[:faces] }} powierzchni wg audytu)"
   report << "Łączny czas: #{(Process.clock_gettime(Process::CLOCK_MONOTONIC)-started).round(3)} s"
   result = report.join("\n")
   return result if lines.empty?
