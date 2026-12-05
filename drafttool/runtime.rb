@@ -1,7 +1,7 @@
 # frozen_string_literal: true
 
 def self.version
-  '0.0.5-dev'
+  '0.0.6-dev'
 end
 
 def self.preview?(entity)
@@ -11,28 +11,28 @@ end
 def self.smoke_test
   model = Sketchup.active_model
   plane = model.entities.active_section_plane
-  return 'Close group/component editing first.' if model.active_path
-  return 'Activate a horizontal section plane at model root.' unless plane
+  return 'Najpierw zakończ edycję grupy lub komponentu.' if model.active_path
+  return 'Aktywuj poziomą płaszczyznę przekroju na głównym poziomie modelu.' unless plane
   camera = model.active_view.camera
-  return 'Set Top view and Parallel Projection first.' if camera.perspective? || camera.direction.z > -0.99999
+  return 'Ustaw widok z góry i rzut równoległy.' if camera.perspective? || camera.direction.z > -0.99999
   a, b, c, d = plane.get_plane.map(&:to_f)
   norm = Math.sqrt(a*a + b*b + c*c)
-  return 'Section must be horizontal.' unless norm.positive? && c.abs/norm > 0.99999
+  return 'Przekrój musi być poziomy.' unless norm.positive? && c.abs/norm > 0.99999
   z = -d/c
   tolerance = 0.01 / 25.4
   stats = {visited: 0, faces: 0, skipped: 0, crossing: 0, truncated: false}
   segments = []
   selected = model.selection.to_a.select { |e| !preview?(e) && (e.is_a?(Sketchup::Face) || e.is_a?(Sketchup::Group) || e.is_a?(Sketchup::ComponentInstance)) }
-  choices = ['Loose root faces', 'Selected walls', 'None']
-  default = selected.empty? ? choices[0] : choices[1]
-  input = UI.inputbox(['Wall hatch source', 'Hatch spacing (mm)', 'Furniture outlines', 'Sampling (mm)'], [default, 70.0, 'Yes', 10.0], [choices.join('|'), '', 'Yes|No', ''], 'DraftTool - wall hatching')
-  return 'Cancelled.' unless input
+  choices = ['Geometria luzem', 'Zaznaczone ściany', 'Brak']
+  default = choices[0]
+  input = UI.inputbox(['Źródło kreskowania ścian', 'Rozstaw kreskowania (mm)', 'Obrysy wyposażenia', 'Dokładność próbkowania (mm)'], [default, 70.0, 'Tak', 10.0], [choices.join('|'), '', 'Tak|Nie', ''], 'DraftTool – rzut techniczny')
+  return 'Anulowano.' unless input
   mode, spacing, furniture, sampling = input
   sampling = sampling.to_f
-  return 'Sampling must be between 5 and 50 mm.' unless sampling.between?(5,50)
+  return 'Dokładność próbkowania musi wynosić od 5 do 50 mm.' unless sampling.between?(5,50)
   spacing = spacing.to_f
-  return 'Hatch spacing must be between 10 and 500 mm.' unless spacing.between?(10,500)
-  return 'Select wall groups or wall faces at model root first.' if mode == choices[1] && selected.empty?
+  return 'Rozstaw kreskowania musi wynosić od 10 do 500 mm.' unless spacing.between?(10,500)
+  return 'Najpierw zaznacz grupy lub powierzchnie ścian na głównym poziomie modelu.' if mode == choices[1] && selected.empty?
   wall_segments = Hash.new { |h,k| h[k] = [] }
   wall_source = lambda do |path|
     root = path.first
@@ -48,34 +48,34 @@ def self.smoke_test
   unique = unique_segments(segments, tolerance)
   report = [
     "DraftTool #{version}",
-    "Section Z: #{(z*25.4).round(2)} mm",
-    "Visited entities: #{stats[:visited]}",
-    "Skipped groups/components outside section: #{stats[:skipped]}",
-    "Faces checked: #{stats[:faces]}",
-    "Faces intersecting section: #{stats[:crossing]}",
-    "Unique cut segments: #{unique.size}",
-    "Scan time: #{elapsed.round(3)} s",
-    "Scan complete: #{!stats[:truncated]}"
+    "Wysokość przekroju: #{(z*25.4).round(2)} mm",
+    "Przeanalizowane elementy: #{stats[:visited]}",
+    "Pominięte grupy i komponenty poza przekrojem: #{stats[:skipped]}",
+    "Sprawdzone powierzchnie: #{stats[:faces]}",
+    "Powierzchnie przecinające przekrój: #{stats[:crossing]}",
+    "Unikalne odcinki przekroju: #{unique.size}",
+    "Czas analizy: #{elapsed.round(3)} s",
+    "Pełna analiza: #{stats[:truncated] ? 'Nie' : 'Tak'}"
   ].join("\n")
-  return report + "\nLimit reached. No preview generated." if stats[:truncated]
-  return report + "\nNo intersection segments found." if unique.empty?
+  return report + "\nOsiągnięto limit. Nie wygenerowano podglądu." if stats[:truncated]
+  return report + "\nNie znaleziono odcinków przekroju." if unique.empty?
   hatch, rejected = [], 0
   wall_segments.each_value do |cuts|
     lines, odd = hatch_segments(unique_segments(cuts, tolerance), z, spacing / 25.4, tolerance)
     hatch.concat(lines)
     rejected += odd
-    return report + "\nHatch limit exceeded. Increase spacing." if hatch.length > 20_000
+    return report + "\nPrzekroczono limit kreskowania. Zwiększ rozstaw." if hatch.length > 20_000
   end
-  report += "\nHatch segments: #{hatch.length}\nAmbiguous hatch rows skipped: #{rejected}"
-  report += "\nNo wall cuts found for selected source." if wall_segments.empty? && mode != 'None'
+  report += "\nOdcinki kreskowania: #{hatch.length}\nPominięte niejednoznaczne linie kreskowania: #{rejected}"
+  report += "\nNie znaleziono przekrojów ścian dla wybranego źródła." if wall_segments.empty? && mode != 'Brak'
   outlines = []
-  if furniture == 'Yes'
-    outlines, detail = furniture_outlines(model, z, sampling/25.4, wall_source)
+  if furniture == 'Tak'
+    outlines, detail = furniture_outlines(model, z, sampling/25.4, wall_segments.keys)
     report += "\n" + detail
   end
-  return report + "\nPreview cancelled." unless UI.messagebox(report + "\n\nGenerate preview to the right of the model?", MB_YESNO) == IDYES
+  return report + "\nAnulowano podgląd." unless UI.messagebox(report + "\n\nWygenerować podgląd po prawej stronie modelu?", MB_YESNO) == IDYES
   count = draw_preview(model, unique, z, hatch, outlines)
-  report + "\nPreview created: #{count} contour edges. Zoom Extents to see it. Undo restores the previous state."
+  report + "\nUtworzono podgląd: #{count} krawędzi przekroju. Dopasuj widok do całości modelu. Cofnij, aby przywrócić poprzedni stan."
 end
 
 def self.walk(model, entities, transform, path, z, tolerance, stats, segments, wall_segments, wall_source)
@@ -173,7 +173,7 @@ def self.hatch_segments(segments, z, spacing, tolerance)
   min,max = rotated.flatten(1).map(&:last).minmax
   first = (min/spacing - 0.37).ceil
   last = (max/spacing - 0.37).floor
-  raise 'Too many hatch rows. Increase spacing.' if last-first > 10_000
+  raise 'Zbyt wiele linii kreskowania. Zwiększ rozstaw.' if last-first > 10_000
   lines, odd = [], 0
   (first..last).each do |i|
     v = (i+0.37)*spacing
@@ -188,7 +188,7 @@ def self.hatch_segments(segments, z, spacing, tolerance)
     hits.each_slice(2) do |u1,u2|
       next if u2-u1 <= tolerance
       lines << [Geom::Point3d.new((u1-v)*k,(u1+v)*k,z), Geom::Point3d.new((u2-v)*k,(u2+v)*k,z)]
-      raise 'Too many hatch segments. Increase spacing.' if lines.length > 20_000
+      raise 'Zbyt wiele odcinków kreskowania. Zwiększ rozstaw.' if lines.length > 20_000
     end
   end
   [lines, odd]
@@ -205,10 +205,10 @@ def self.draw_preview(model, segments, z, hatch, outlines)
   min_x = segments.flatten.map(&:x).min
   max_x = source_bounds.valid? ? source_bounds.max.x : segments.flatten.map(&:x).max
   dx = max_x-min_x+500.mm
-  model.start_operation('DraftTool cut preview', true)
+  model.start_operation('DraftTool – podgląd przekroju', true)
   begin
     group = model.entities.add_group
-    group.name = 'DraftTool - temporary section preview'
+    group.name = 'DraftTool – tymczasowy podgląd przekroju'
     group.set_attribute('DraftTool','section_preview',true)
     group.set_attribute('DraftTool','source_section_z_mm',z*25.4)
     group.set_attribute('DraftTool','preview_offset_x_mm',dx*25.4)
@@ -219,14 +219,14 @@ def self.draw_preview(model, segments, z, hatch, outlines)
     count = group.entities.grep(Sketchup::Edge).size
     unless hatch.empty?
       hatch_group = group.entities.add_group
-      hatch_group.name = 'DraftTool - wall hatch'
+      hatch_group.name = 'DraftTool – kreskowanie ścian'
       hatch.each do |p,q|
         hatch_group.entities.add_line([p.x+dx,p.y,z-1.mm],[q.x+dx,q.y,z-1.mm])
       end
     end
     unless outlines.empty?
       furniture_group = group.entities.add_group
-      furniture_group.name = 'DraftTool - furniture outlines'
+      furniture_group.name = 'DraftTool – obrysy wyposażenia'
       outlines.each do |p,q|
         furniture_group.entities.add_line([p.x+dx,p.y,z-1.mm],[q.x+dx,q.y,z-1.mm])
       end
@@ -241,20 +241,17 @@ def self.draw_preview(model, segments, z, hatch, outlines)
 end
 
 
-# First-pass top-view silhouette extraction. Only complete root-level
-# furniture instances below the section are considered in this prototype.
+# Top-view silhouette extraction with nested instance discovery and section clipping.
 # Sample triangle coverage with a depth buffer, then vectorize boundaries.
-def self.furniture_outlines(model, z, step, wall_source)
+def self.furniture_outlines(model, z, step, wall_keys)
   started = Process.clock_gettime(Process::CLOCK_MONOTONIC)
-  roots = model.entities.select do |e|
-    next false unless e.is_a?(Sketchup::Group) || e.is_a?(Sketchup::ComponentInstance)
-    next false if preview?(e) || e.hidden? || wall_source.call([e])
-    next false unless model.drawing_element_visible?([e])
-    e.bounds.valid? && e.bounds.max.z.to_f <= z + 0.01/25.4
-  end
-  return [[], 'Furniture: no complete groups/components below section.'] if roots.empty?
+  roots = []
+  discovery = {seen: 0, hidden: 0, walls: 0, above: 0, nested: 0, partial: 0, visited: 0}
+  collect_furniture(model, model.entities, Geom::Transformation.new, [], z, wall_keys, roots, discovery)
+  summary = "Kandydaci: #{discovery[:seen]} | ukryte: #{discovery[:hidden]} | ściany: #{discovery[:walls]} | nad przekrojem: #{discovery[:above]}\nRozwinięte kontenery: #{discovery[:nested]} | częściowo przecięte: #{discovery[:partial]}"
+  return [[], summary + "\nNie znaleziono wyposażenia poniżej przekroju."] if roots.empty?
   bounds = Geom::BoundingBox.new
-  roots.each { |e| bounds.add(e.bounds) }
+  roots.each { |r| bounds.add(r[:bounds]) }
   # Bound memory and work; disclose effective resolution if coarsened.
   step = [step, bounds.width.to_f/600.0, bounds.height.to_f/600.0].max
   x0 = bounds.min.x.to_f - step
@@ -265,8 +262,11 @@ def self.furniture_outlines(model, z, step, wall_source)
   depths = Array.new(w*h, -Float::INFINITY)
   stats = {faces: 0, triangles: 0, samples: 0, visited: 0}
   roots.each_with_index do |root,i|
-    project_faces(model, root.definition.entities, root.transformation, [root], stats) do |a,b,c|
-      raster_triangle(a,b,c, i+1, x0,y0,step,w,h,labels,depths,stats)
+    project_faces(model, root[:entities], root[:transform], root[:path], stats, root[:direct]) do |a,b,c|
+      clipped = clip_triangle([a,b,c],z)
+      (1...clipped.length-1).each do |j|
+        raster_triangle(clipped[0],clipped[j],clipped[j+1], i+1, x0,y0,step,w,h,labels,depths,stats)
+      end
     end
   end
   chains = grid_boundaries(labels,w,h)
@@ -282,23 +282,86 @@ def self.furniture_outlines(model, z, step, wall_source)
     end
   end
   elapsed = Process.clock_gettime(Process::CLOCK_MONOTONIC)-started
-  [outlines, "Furniture roots: #{roots.length}\nFurniture faces: #{stats[:faces]}\nFurniture triangles: #{stats[:triangles]}\nEffective sampling: #{(step*25.4).round(2)} mm\nFurniture outline segments: #{outlines.length}\nFurniture time: #{elapsed.round(3)} s"]
+  [outlines, summary + "\nObiekty wyposażenia: #{roots.length}\nPowierzchnie wyposażenia: #{stats[:faces]}\nTrójkąty wyposażenia: #{stats[:triangles]}\nRzeczywista dokładność próbkowania: #{(step*25.4).round(2)} mm\nOdcinki obrysów wyposażenia: #{outlines.length}\nCzas analizy wyposażenia: #{elapsed.round(3)} s"]
 rescue RuntimeError => e
-  raise unless e.message.start_with?('Furniture limit:')
-  [[], e.message + ' (cut and hatch only)']
+  raise unless e.message.start_with?('Limit wyposażenia:')
+  [[], e.message + ' (tylko przekrój i kreskowanie)']
 end
 
-def self.project_faces(model, entities, transform, path, stats, &block)
+# Traverse mixed-height containers; keep complete below-cut instances as
+# coherent silhouettes. Never classify an object as a wall solely because
+# it was selected: wall_keys contains only sources with actual cut lines.
+def self.collect_furniture(model, entities, transform, path, z, wall_keys, roots, stats)
   entities.each do |e|
     stats[:visited] += 1
-    raise 'Furniture limit: too many entities' if stats[:visited] > 1_000_000
+    raise 'Limit wyposażenia: zbyt wiele elementów podczas wykrywania' if stats[:visited] > 1_000_000
+    next unless e.is_a?(Sketchup::Group) || e.is_a?(Sketchup::ComponentInstance)
+    next if preview?(e)
+    stats[:seen] += 1
+    ep = path + [e]
+    if e.hidden? || !model.drawing_element_visible?(ep)
+      stats[:hidden] += 1
+      next
+    end
+    if path.empty? && wall_keys.include?(e.persistent_id)
+      stats[:walls] += 1
+      next
+    end
+    tr = transform*e.transformation
+    local = e.definition.bounds
+    next unless local.valid?
+    bb = Geom::BoundingBox.new
+    (0..7).each { |i| bb.add(local.corner(i).transform(tr)) }
+    if bb.min.z.to_f > z
+      stats[:above] += 1
+      next
+    end
+    children = e.definition.entities
+    if bb.max.z.to_f <= z
+      roots << {entities: children, transform: tr, path: ep, bounds: bb, direct: false}
+    else
+      stats[:partial] += 1
+      has_children = children.any? { |c| c.is_a?(Sketchup::Group) || c.is_a?(Sketchup::ComponentInstance) }
+      if has_children
+        stats[:nested] += 1
+        collect_furniture(model, children, tr, ep, z, wall_keys, roots, stats)
+        # Direct faces of mixed containers are deliberately omitted:
+        # they often represent the building shell or floor.
+      else
+        roots << {entities: children, transform: tr, path: ep, bounds: bb, direct: false}
+      end
+    end
+  end
+end
+
+# Clip a world-space triangle against the retained half-space z <= cut.
+def self.clip_triangle(vertices,z)
+  result = []
+  vertices.each_with_index do |a,i|
+    b = vertices[(i+1)%vertices.length]
+    inside_a = a[2] <= z
+    inside_b = b[2] <= z
+    result << a if inside_a
+    if inside_a != inside_b
+      t = (z-a[2])/(b[2]-a[2])
+      result << [a[0]+(b[0]-a[0])*t,a[1]+(b[1]-a[1])*t,z]
+    end
+  end
+  result
+end
+
+def self.project_faces(model, entities, transform, path, stats, direct=false, &block)
+  entities.each do |e|
+    stats[:visited] += 1
+    raise 'Limit wyposażenia: zbyt wiele elementów' if stats[:visited] > 1_000_000
     group = e.is_a?(Sketchup::Group) || e.is_a?(Sketchup::ComponentInstance)
     next unless group || e.is_a?(Sketchup::Face)
     next if e.hidden? || preview?(e)
     ep = path + [e]
     next unless model.drawing_element_visible?(ep)
     if group
-      project_faces(model,e.definition.entities,transform*e.transformation,ep,stats,&block)
+      next if direct
+      project_faces(model,e.definition.entities,transform*e.transformation,ep,stats,false,&block)
     else
       stats[:faces] += 1
       mesh = e.mesh(0)
@@ -311,7 +374,7 @@ def self.project_faces(model, entities, transform, path, stats, &block)
         next if ids.length < 3
         (1...ids.length-1).each do |i|
           stats[:triangles] += 1
-          raise 'Furniture limit: too many triangles' if stats[:triangles] > 400_000
+          raise 'Limit wyposażenia: zbyt wiele trójkątów' if stats[:triangles] > 400_000
           block.call(points[ids[0]],points[ids[i]],points[ids[i+1]])
         end
       end
@@ -329,7 +392,7 @@ def self.raster_triangle(a,b,c,label,x0,y0,step,w,h,labels,depths,stats)
   ymax = [h-1,(([ay,by,cy].max-y0)/step-0.5).floor].min
   return if xmin>xmax || ymin>ymax
   stats[:samples] += (xmax-xmin+1)*(ymax-ymin+1)
-  raise 'Furniture limit: too many raster samples' if stats[:samples] > 15_000_000
+  raise 'Limit wyposażenia: zbyt wiele próbek' if stats[:samples] > 15_000_000
   (ymin..ymax).each do |iy|
     y = y0+(iy+0.5)*step
     (xmin..xmax).each do |ix|
