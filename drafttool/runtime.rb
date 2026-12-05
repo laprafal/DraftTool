@@ -1,7 +1,7 @@
 # frozen_string_literal: true
 
 def self.version
-  '0.0.13-dev'
+  '0.0.14-dev'
 end
 
 def self.preview?(entity)
@@ -760,10 +760,8 @@ def self.native_vector_test(model,z)
     Laprafal::DraftToolDiagnostics.write('WEKTORY OK pobranie ścieżek; START odczytu odcinków')
     counts = Hash.new(0)
     types = Hash.new(0)
-    raw = []
-    read_native_paths(exploded, counts, types, raw, {next_log: 10_000})
-    Laprafal::DraftToolDiagnostics.write("WEKTORY OK odczyt #{raw.length} odcinków")
-    # Calibrate inverse orthographic projection from three known world points.
+    # Calibrate before extraction so duplicate segments can be discarded
+    # immediately, in the same model-space tolerance as the previous test.
     unit = 1000.mm.to_f
     origin = viewport.model_to_paper_point(Geom::Point3d.new(0,0,z))
     px = viewport.model_to_paper_point(Geom::Point3d.new(unit,0,z))
@@ -777,10 +775,7 @@ def self.native_vector_test(model,z)
     error = Math.hypot(check.x-origin.x-ax-bx,check.y-origin.y-ay-by)
     report = ["DraftTool #{version} – test wektorów natywnych",
               "Zapis kopii: #{(saved-started).round(3)} s",
-              "Render wektorowy: #{(rendered-saved).round(3)} s",
-              "Typy obiektów: #{counts.map { |k,v| "#{k}: #{v}" }.join(', ')}",
-              "Typy punktów ścieżek: #{types.inspect}",
-              "Proste odcinki na papierze: #{raw.length}",
+              "Przygotowanie i render wektorowy: #{(rendered-saved).round(3)} s",
               "Błąd kalibracji na papierze: #{error.round(8)}"]
     if scale_x > 1e-8 && scale_y > 1e-8 && det.abs > 1e-12 &&
        (scale_x-scale_y).abs/[scale_x,scale_y].max < 0.001 &&
@@ -788,10 +783,27 @@ def self.native_vector_test(model,z)
        error/[scale_x,scale_y].max < 0.001
       inv = lambda do |p|
         x,y = p[0]-origin.x,p[1]-origin.y
-        Geom::Point3d.new(unit*(by*x-bx*y)/det,unit*(ax*y-ay*x)/det,z)
+        [unit*(by*x-bx*y)/det,unit*(ax*y-ay*x)/det]
       end
-      lines = unique_segments(raw.map { |p,q| [inv.call(p),inv.call(q)] },0.1.mm)
-      report << "Odcinki w skali modelu: #{lines.length}"
+      progress = {raw: 0, next_log: 100_000, duplicates: 0, collapsed: 0,
+                  unique: {}, inv: inv, tolerance: 0.1.mm.to_f,
+                  deadline: Process.clock_gettime(Process::CLOCK_MONOTONIC)+30.0}
+      read_started = Process.clock_gettime(Process::CLOCK_MONOTONIC)
+      read_native_paths(exploded, counts, types, progress)
+      read_elapsed = Process.clock_gettime(Process::CLOCK_MONOTONIC)-read_started
+      lines = progress[:unique].values.map do |p,q|
+        [Geom::Point3d.new(p[0],p[1],z),Geom::Point3d.new(q[0],q[1],z)]
+      end
+      report.concat([
+        "Typy obiektów: #{counts.map { |k,v| "#{k}: #{v}" }.join(', ')}",
+        "Typy punktów ścieżek: #{types.inspect}",
+        "Proste odcinki na papierze: #{progress[:raw]}",
+        "Usunięte duplikaty: #{progress[:duplicates]}",
+        "Odcinki zanikające w tolerancji 0,1 mm: #{progress[:collapsed]}",
+        "Odcinki w skali modelu: #{lines.length}",
+        "Odczyt i deduplikacja: #{read_elapsed.round(3)} s"
+      ])
+      Laprafal::DraftToolDiagnostics.write("WEKTORY OK odczyt #{progress[:raw]} | unikalne #{lines.length}")
     else
       report << 'Nie udało się potwierdzić rzutu ortogonalnego i skali. Podgląd zablokowany.'
     end
@@ -810,10 +822,34 @@ rescue StandardError, ScriptError => e
   "Test wektorów nie powiódł się: #{e.class}: #{e.message}\n#{Array(e.backtrace).first(5).join("\n")}"
 end
 
-def self.read_native_paths(entity,counts,types,raw,progress)
+def self.accept_native_segment(p,q,progress)
+  return unless p && q && p != q
+  progress[:raw] += 1
+  inv = progress[:inv]
+  pp,qq = inv.call(p),inv.call(q)
+  tolerance = progress[:tolerance]
+  key = [pp,qq].map { |v| [(v[0]/tolerance).round,(v[1]/tolerance).round] }.sort
+  if key[0] == key[1]
+    progress[:collapsed] += 1
+  elsif progress[:unique].key?(key)
+    progress[:duplicates] += 1
+  else
+    progress[:unique][key] = [pp,qq]
+  end
+  if progress[:raw] >= progress[:next_log]
+    Laprafal::DraftToolDiagnostics.write("WEKTORY ODCZYT | #{progress[:raw]} surowych | #{progress[:unique].length} unikalnych")
+    progress[:next_log] += 100_000
+  end
+  if progress[:raw] > 2_000_000 || progress[:unique].length > 150_000 ||
+     (progress[:raw] % 4096 == 0 && Process.clock_gettime(Process::CLOCK_MONOTONIC) > progress[:deadline])
+    raise "Limit analizy wektorów: #{progress[:raw]} surowych / #{progress[:unique].length} unikalnych. Podgląd nie powstał."
+  end
+end
+
+def self.read_native_paths(entity,counts,types,progress)
   counts[entity.class.name] += 1
   if entity.is_a?(Layout::Group)
-    entity.entities.each { |child| read_native_paths(child,counts,types,raw,progress) }
+    entity.entities.each { |child| read_native_paths(child,counts,types,progress) }
   elsif entity.is_a?(Layout::Path)
     points = entity.points
     kinds = entity.point_types
@@ -827,20 +863,14 @@ def self.read_native_paths(entity,counts,types,raw,progress)
       when Layout::Path::POINT_TYPE_MOVE_TO
         first = previous = xy
       when Layout::Path::POINT_TYPE_LINE_TO
-        raw << [previous,xy] if previous && previous != xy
+        accept_native_segment(previous,xy,progress)
         previous = xy
       when Layout::Path::POINT_TYPE_CLOSE
-        raw << [previous,first] if previous && first && previous != first
+        accept_native_segment(previous,first,progress)
         first = previous = nil
       else
-        # Curves require separate handling. Never interpret control points as edges.
         previous = nil
       end
-      if raw.length >= progress[:next_log]
-        Laprafal::DraftToolDiagnostics.write("WEKTORY ODCZYT | #{raw.length} odcinków")
-        progress[:next_log] += 10_000
-      end
-      raise 'Przekroczono limit odczytu 200 000 odcinków.' if raw.length > 200_000
     end
   end
 end
