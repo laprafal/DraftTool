@@ -78,10 +78,11 @@ module Laprafal
       active.delete(definition)
     end
 
-    def audit(model)
+    def audit(model, structured: false)
       memo, active, rows = {}, {}, []
       state = {deadline: Process.clock_gettime(Process::CLOCK_MONOTONIC)+15.0, definitions: []}
       failure = nil
+      objects = []
       begin
         model.entities.each do |e|
           next unless instance?(e)
@@ -91,6 +92,7 @@ module Laprafal
           write("AUDYT START #{desc}", console: false)
           faces,edges = definition_cost(e.definition,memo,active,desc,state)
           rows << [faces,edges,desc]
+          objects << {entity: e, faces: faces, edges: edges, name: desc}
           write("AUDYT OK #{desc} | #{faces} pow. | #{edges} kraw.", console: false)
         end
       rescue StandardError => e
@@ -113,7 +115,7 @@ module Laprafal
       puts "[DraftTool] TOP 10 – #{rows.length} obiektów, #{memo.length} definicji (również ukryta geometria wewnętrzna)"
       puts top
       puts "[DraftTool] Wynik częściowy: #{failure}" if failure
-      report
+      structured ? {objects: objects, failure: failure, report: report} : report
     end
 
     def run
