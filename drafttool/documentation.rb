@@ -152,7 +152,7 @@ def self.draw_documentation(model,segments,z,projected=[])
 end
 
 def self.documentation_summary(stats)
-  "Scena: #{stats[:scene]}\nKrawędzie: #{stats[:total]} (zachowane #{stats[:kept]}, nowe #{stats[:added]}, usunięte #{stats[:removed]}).\nZapisz SKP i zaktualizuj odniesienie w LayOut."
+  "Scena: #{stats[:scene]}\nKrawędzie: #{stats[:total]} (zachowane #{stats[:kept]}, nowe #{stats[:added]}, usunięte #{stats[:removed]}).\n"+publish_documentation
 end
 
 def self.ensure_source_view(model)
