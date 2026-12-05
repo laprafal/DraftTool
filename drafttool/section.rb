@@ -138,7 +138,7 @@ def self.hatch_segments(segments, z, spacing, tolerance)
   [lines, odd]
 end
 
-def self.draw_preview(model, segments, z, hatch)
+def self.draw_preview(model, segments, z, hatch, projected=[])
   source_bounds = Geom::BoundingBox.new
   old = model.entities.grep(Sketchup::Group).select { |g| preview?(g) }
   model.entities.each do |e|
@@ -166,6 +166,13 @@ def self.draw_preview(model, segments, z, hatch)
       hatch_group.name = 'DraftTool – kreskowanie ścian'
       hatch.each do |p,q|
         hatch_group.entities.add_line([p.x+dx,p.y,z-1.mm],[q.x+dx,q.y,z-1.mm])
+      end
+    end
+    unless projected.empty?
+      projection_group = group.entities.add_group
+      projection_group.name = 'DraftTool – ściany poniżej przekroju'
+      projected.each do |p,q|
+        projection_group.entities.add_line([p.x+dx,p.y,z-1.mm],[q.x+dx,q.y,z-1.mm])
       end
     end
     model.entities.erase_entities(old) unless old.empty?
@@ -225,4 +232,86 @@ def self.vector_wall_hatch(model,z,mode,spacing,selected,tag,omitted)
 rescue StandardError => e
   Laprafal::DraftToolDiagnostics.write("KRESKOWANIE BŁĄD | #{e.full_message}")
   [[], "Nie wygenerowano kreskowania: #{e.message}"]
+end
+
+# Supplement a true section with visible horizontal wall edges below it.
+# Never ask LayOut to render furniture. Only inspect the chosen wall source.
+def self.wall_projection(model,z,mode,selected,wall_source,cut_lines)
+  tolerance = 0.1.mm.to_f
+  minimum = 0.5.mm.to_f
+  deadline = Process.clock_gettime(Process::CLOCK_MONOTONIC)+12.0
+  state = {rays: 0, visited: 0}
+  candidates = []
+  key_for = lambda do |p,q|
+    [p,q].map { |v| [(v.x/tolerance).round,(v.y/tolerance).round] }.sort
+  end
+  seen = cut_lines.to_h { |p,q| [key_for.call(p,q),true] }
+  guard = lambda do
+    raise 'limit analizy obrysu ścian' if state[:visited] > 100_000 || state[:rays] > 2400 || Process.clock_gettime(Process::CLOCK_MONOTONIC) > deadline
+  end
+  collect_face = lambda do |face,tr,path|
+    state[:visited] += 1
+    guard.call if state[:visited] % 256 == 0
+    return if face.hidden? || !wall_source.call(path+[face]) || !model.drawing_element_visible?(path+[face])
+    normal = face.normal.transform(tr)
+    return if normal.length < 1e-12 || normal.z.abs/normal.length < 0.9
+    face.edges.each do |edge|
+      next if edge.hidden? || edge.soft? || !model.drawing_element_visible?(path+[edge])
+      p = edge.start.position.transform(tr)
+      q = edge.end.position.transform(tr)
+      next unless [p.z,q.z].max < z-minimum
+      next if (p.z-q.z).abs > minimum
+      next if Math.hypot(p.x-q.x,p.y-q.y) < minimum
+      candidates << [p,q]
+      raise 'limit krawędzi obrysu ścian' if candidates.length > 12_000
+    end
+  end
+  scan = lambda do |entities,tr,path|
+    guard.call
+    entities.grep(Sketchup::Face).each { |face| collect_face.call(face,tr,path) }
+    (entities.grep(Sketchup::Group)+entities.grep(Sketchup::ComponentInstance)).each do |e|
+      next if preview?(e) || e.hidden? || !model.drawing_element_visible?(path+[e])
+      next_tr = tr*e.transformation
+      box = e.definition.bounds
+      next unless box.valid?
+      low = (0..7).map { |i| box.corner(i).transform(next_tr).z }.min
+      next if low >= z-minimum
+      scan.call(e.definition.entities,next_tr,path+[e])
+    end
+  end
+  roots = model.entities.to_a
+  roots = roots.select { |e| selected.include?(e) } if mode == 'Zaznaczone ściany'
+  roots = roots.grep(Sketchup::Face) if mode == 'Geometria luzem'
+  scan.call(roots,Geom::Transformation.new,[])
+  # Prefer higher edges at the same XY position; test both sides so that
+  # an edge between the sill and an opening remains visible.
+  candidates.sort_by! { |p,q| -(p.z+q.z) }
+  output = []
+  ray_direction = Geom::Vector3d.new(0,0,-1)
+  candidates.each do |p,q|
+    key = key_for.call(p,q)
+    next if seen[key]
+    dx,dy = q.x-p.x,q.y-p.y
+    length = Math.hypot(dx,dy)
+    offset = 0.3.mm.to_f
+    ox,oy = -dy/length*offset,dx/length*offset
+    # Test three positions; keep only edges visible over their full length.
+    visible = [0.2,0.5,0.8].all? do |u|
+      px,py,pz = p.x+dx*u,p.y+dy*u,p.z+(q.z-p.z)*u
+      [-1,1].any? do |side|
+        state[:rays] += 1
+        guard.call
+        hit = model.raytest([Geom::Point3d.new(px+ox*side,py+oy*side,z-0.1.mm),ray_direction],true)
+        hit && (hit[0].z-pz).abs <= 1.mm
+      end
+    end
+    next unless visible
+    seen[key] = true
+    output << [Geom::Point3d.new(p.x,p.y,z),Geom::Point3d.new(q.x,q.y,z)]
+  end
+  Laprafal::DraftToolDiagnostics.write("OBRYS ŚCIAN | #{candidates.length} kandydatów | #{state[:rays]} promieni | #{output.length} odcinków")
+  [output,nil]
+rescue StandardError => e
+  Laprafal::DraftToolDiagnostics.write("OBRYS ŚCIAN BŁĄD | #{e.full_message}")
+  [[], "Pominięto dodatkowy obrys ścian: #{e.message}. Przekrój i kreskowanie bez zmian."]
 end
