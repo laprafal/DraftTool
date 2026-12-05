@@ -59,7 +59,7 @@ module Laprafal
       raise 'Limit czasu audytu' if Process.clock_gettime(Process::CLOCK_MONOTONIC) > state[:deadline]
       raise 'Limit definicji audytu' if memo.length + active.length >= 2000
       active[definition] = true
-      write("AUDYT START #{context} | definicja #{definition.name}")
+      state[:current] = context
       ents = definition.entities
       faces = ents.grep(Sketchup::Face).length
       edges = ents.grep(Sketchup::Edge).length
@@ -72,7 +72,7 @@ module Laprafal
       end
       memo[definition] = [faces,edges]
       state[:definitions] << [faces,edges,own[0],own[1],context]
-      write("AUDYT OK #{context} | #{faces} powierzchni | #{edges} krawędzi")
+      state[:current] = context
       memo[definition]
     ensure
       active.delete(definition)
@@ -80,7 +80,7 @@ module Laprafal
 
     def audit(model)
       memo, active, rows = {}, {}, []
-      state = {deadline: Process.clock_gettime(Process::CLOCK_MONOTONIC)+10.0, definitions: []}
+      state = {deadline: Process.clock_gettime(Process::CLOCK_MONOTONIC)+15.0, definitions: []}
       failure = nil
       begin
         model.entities.each do |e|
@@ -88,12 +88,15 @@ module Laprafal
           next if e.get_attribute('DraftTool','section_preview') || e.get_attribute('DraftTool','line_test')
           next if e.hidden? || !model.drawing_element_visible?([e])
           desc = description(e)
+          write("AUDYT START #{desc}", console: false)
           faces,edges = definition_cost(e.definition,memo,active,desc,state)
           rows << [faces,edges,desc]
+          write("AUDYT OK #{desc} | #{faces} pow. | #{edges} kraw.", console: false)
         end
       rescue StandardError => e
         failure = e.message
-        write("AUDYT PRZERWANY: #{e.full_message}")
+        write("AUDYT PRZERWANY: #{failure} | #{state[:current]}")
+        write(e.full_message, console: false)
       end
       ranked = rows.sort_by { |f,edges,_| -(f+edges) }
       detail = ranked.first(30).each_with_index.map { |(f,e,n),i| "#{i+1}. #{n} | #{f} powierzchni | #{e} krawędzi" }
