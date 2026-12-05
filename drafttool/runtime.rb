@@ -1,7 +1,7 @@
 # frozen_string_literal: true
 
 def self.version
-  '0.0.12-dev'
+  '0.0.13-dev'
 end
 
 def self.preview?(entity)
@@ -97,6 +97,7 @@ def self.smoke_test
   diagnostic.write('START tworzenia geometrii podglądu')
   count = draw_preview(model, unique, z, hatch, outlines)
   diagnostic.write("KONIEC tworzenia podglądu | #{count} krawędzi")
+  diagnostic.write(report)
   report + "\nUtworzono podgląd: #{count} krawędzi przekroju. Dopasuj widok do całości modelu. Cofnij, aby przywrócić poprzedni stan."
 rescue StandardError, ScriptError => e
   Laprafal::DraftToolDiagnostics.write("BŁĄD #{e.full_message}")
@@ -104,7 +105,9 @@ rescue StandardError, ScriptError => e
 end
 
 def self.walk(model, entities, transform, path, z, tolerance, stats, segments, wall_segments, wall_source)
+  current = nil
   entities.each do |entity|
+    current = entity
     if stats[:visited] >= 500_000
       stats[:truncated] = true
       break
@@ -146,7 +149,23 @@ def self.walk(model, entities, transform, path, z, tolerance, stats, segments, w
       end
     end
   end
+rescue StandardError, ScriptError => e
+  unless stats[:error_logged]
+    stats[:error_logged] = true
+    context = path.dup
+    context << current if current && current.valid?
+    names = context.map do |item|
+      if item.is_a?(Sketchup::Group) || item.is_a?(Sketchup::ComponentInstance)
+        Laprafal::DraftToolDiagnostics.description(item)
+      else
+        "#{item.typename} [PID #{item.persistent_id}]"
+      end
+    end
+    Laprafal::DraftToolDiagnostics.write("PRZEKRÓJ BŁĄD | #{names.join(' > ')} | #{e.class}: #{e.message}")
+  end
+  raise
 end
+
 
 # Intersect all face boundary loops with the horizontal plane. Classify
 # each interval's midpoint in local coordinates to respect holes/concavity.
@@ -742,7 +761,7 @@ def self.native_vector_test(model,z)
     counts = Hash.new(0)
     types = Hash.new(0)
     raw = []
-    read_native_paths(exploded, counts, types, raw)
+    read_native_paths(exploded, counts, types, raw, {next_log: 10_000})
     Laprafal::DraftToolDiagnostics.write("WEKTORY OK odczyt #{raw.length} odcinków")
     # Calibrate inverse orthographic projection from three known world points.
     unit = 1000.mm.to_f
@@ -791,10 +810,10 @@ rescue StandardError, ScriptError => e
   "Test wektorów nie powiódł się: #{e.class}: #{e.message}\n#{Array(e.backtrace).first(5).join("\n")}"
 end
 
-def self.read_native_paths(entity,counts,types,raw)
+def self.read_native_paths(entity,counts,types,raw,progress)
   counts[entity.class.name] += 1
   if entity.is_a?(Layout::Group)
-    entity.entities.each { |child| read_native_paths(child,counts,types,raw) }
+    entity.entities.each { |child| read_native_paths(child,counts,types,raw,progress) }
   elsif entity.is_a?(Layout::Path)
     points = entity.points
     kinds = entity.point_types
@@ -816,6 +835,10 @@ def self.read_native_paths(entity,counts,types,raw)
       else
         # Curves require separate handling. Never interpret control points as edges.
         previous = nil
+      end
+      if raw.length >= progress[:next_log]
+        Laprafal::DraftToolDiagnostics.write("WEKTORY ODCZYT | #{raw.length} odcinków")
+        progress[:next_log] += 10_000
       end
       raise 'Przekroczono limit odczytu 200 000 odcinków.' if raw.length > 200_000
     end
