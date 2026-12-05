@@ -1,14 +1,16 @@
 # frozen_string_literal: true
 require 'sketchup.rb'
-require 'open3'
+require 'tmpdir'
+require 'json'
+require 'base64'
 require 'cgi'
 
 module Laprafal
   module DraftToolDev
     extend self
-    ROOT = File.read(File.join(__dir__, 'drafttool_dev_path.txt'), encoding: 'UTF-8').strip
-    RUNTIME = File.join(ROOT, 'drafttool', 'runtime.rb')
-    @log = []
+    ROOT = File.read(File.join(__dir__, 'drafttool_dev_path.txt'), encoding: 'UTF-8').strip unless const_defined?(:ROOT, false)
+    RUNTIME = File.join(ROOT, 'drafttool', 'runtime.rb') unless const_defined?(:RUNTIME, false)
+    @log ||= []
 
     def log(message)
       entry = "#{Time.now.strftime('%H:%M:%S')} #{message}"
@@ -17,14 +19,47 @@ module Laprafal
       puts "[DraftTool] #{entry}"
     end
 
+    # SketchUp on Windows can lose Open3 pipe output. PowerShell owns
+    # the redirection instead, and Ruby reads the files after exit.
     def git(*args)
-      output, error, status = Open3.capture3(
-        {'GIT_TERMINAL_PROMPT' => '0'},
-        'git', '-C', ROOT, '-c', 'http.lowSpeedLimit=1000',
-        '-c', 'http.lowSpeedTime=15', *args
-      )
-      raise "Git #{args.first}: #{error.strip}\n#{output.strip}" unless status.success?
-      output.strip
+      git_args = ['-c', 'http.lowSpeedLimit=1000', '-c', 'http.lowSpeedTime=15', *args]
+      unless git_args.all? { |arg| arg.match?(/\A[A-Za-z0-9._=:\/-]+\z/) }
+        raise 'Unsupported Git argument'
+      end
+      script = <<~'PS'
+        $ErrorActionPreference = 'Stop'
+        try {
+          $exe = (Get-Command git.exe -CommandType Application | Select-Object -First 1).Source
+          $gitArgs = @(ConvertFrom-Json -InputObject $env:DRAFTTOOL_GIT_ARGS)
+          $p = Start-Process -FilePath $exe -ArgumentList $gitArgs -WorkingDirectory $env:DRAFTTOOL_GIT_ROOT -RedirectStandardOutput $env:DRAFTTOOL_GIT_OUT -RedirectStandardError $env:DRAFTTOOL_GIT_ERR -WindowStyle Hidden -Wait -PassThru
+          exit $p.ExitCode
+        } catch {
+          [IO.File]::AppendAllText($env:DRAFTTOOL_GIT_ERR, $_.ToString())
+          exit 125
+        }
+      PS
+      encoded = Base64.strict_encode64(script.encode('UTF-16LE'))
+      Dir.mktmpdir('drafttool-git-') do |dir|
+        out = File.join(dir, 'stdout.txt')
+        err = File.join(dir, 'stderr.txt')
+        env = {
+          'GIT_TERMINAL_PROMPT' => '0',
+          'DRAFTTOOL_GIT_ARGS' => JSON.generate(git_args),
+          'DRAFTTOOL_GIT_ROOT' => File.expand_path(ROOT),
+          'DRAFTTOOL_GIT_OUT' => out,
+          'DRAFTTOOL_GIT_ERR' => err
+        }
+        ok = system(env, 'powershell.exe', '-NoLogo', '-NoProfile',
+                    '-NonInteractive', '-WindowStyle', 'Hidden',
+                    '-EncodedCommand', encoded)
+        output = File.file?(out) ? File.binread(out).force_encoding('UTF-8').scrub.strip : ''
+        error = File.file?(err) ? File.binread(err).force_encoding('UTF-8').scrub.strip : ''
+        raise "Git #{args.first} failed: #{error}\n#{output}" unless ok
+        if args.first == 'rev-parse' && output.empty?
+          raise 'Git returned no commit identifier'
+        end
+        output
+      end
     end
 
     def reload_runtime
@@ -50,7 +85,8 @@ module Laprafal
     end
 
     def update
-      raise 'Switch the local repository to develop first.' unless git('branch', '--show-current') == 'develop'
+      branch = git('branch', '--show-current')
+      raise "Expected develop, got #{branch.inspect}. Check Diagnostics." unless branch == 'develop'
       raise 'Local changes detected. Commit or stash them first.' unless git('status', '--porcelain').empty?
       log(git('pull', '--ff-only', 'origin', 'develop'))
       if reload_runtime
