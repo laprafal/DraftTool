@@ -1,7 +1,7 @@
 # frozen_string_literal: true
 
 def self.version
-  '0.0.26-dev'
+  '0.0.27-dev'
 end
 
 def self.preview?(entity)
@@ -77,9 +77,9 @@ def self.run_section
   tag_choices = model.layers.to_a.reject { |tag| tag == model.layers[0] || tag.name.include?('|') }.sort_by(&:name).to_h { |tag| ["Tag: #{tag.name}",tag] }
   choices.concat(tag_choices.keys)
   default = selected.empty? ? 'Geometria luzem' : 'Zaznaczone ściany'
-  input = UI.inputbox(['Źródło kreskowania ścian', 'Rozstaw kreskowania (mm)'], [default,70.0], [choices.join('|'),''], 'DraftTool – przekrój i kreskowanie')
+  input = UI.inputbox(['Źródło kreskowania ścian', 'Rozstaw kreskowania (mm)', 'Widoczne krawędzie ścian poniżej przekroju'], [default,70.0,'Tak'], [choices.join('|'),'','Tak|Nie'], 'DraftTool – przekrój i kreskowanie')
   return 'Anulowano.' unless input
-  mode,spacing = input
+  mode,spacing,below = input
   spacing = spacing.to_f
   return 'Rozstaw kreskowania musi wynosić od 10 do 500 mm.' if mode != 'Brak' && !spacing.between?(10,500)
   return 'Najpierw zaznacz grupy lub powierzchnie ścian na głównym poziomie modelu.' if mode == 'Zaznaczone ściany' && selected.empty?
@@ -122,8 +122,12 @@ def self.run_section
     return 'Limit kreskowania – zwiększ rozstaw.' if hatch.length > 20_000
   end
   diagnostic.write("KRESKOWANIE | #{mode} | #{cut_count} odcinków ścian | #{hatch.length} kresek | #{rejected} niejednoznacznych linii")
-  count = draw_preview(model,unique,z,hatch)
+  projected,projection_warning = below == 'Tak' && mode != 'Brak' ?
+    wall_projection(model,z,mode,selected,wall_source,unique) : [[],nil]
+  count = draw_preview(model,unique,z,hatch,projected)
   result = "Przekrój gotowy: #{count} krawędzi.\nKreskowanie: #{hatch.length} odcinków.\nŹródło: #{mode} (#{cut_count} odcinków ścian).\nCzas: #{(Process.clock_gettime(Process::CLOCK_MONOTONIC)-started).round(1)} s."
+  result += "\nKrawędzie poniżej przekroju: #{projected.length}." if below == 'Tak'
+  result += "\n#{projection_warning}" if projection_warning
   if mode != 'Brak'
     if cut_count == 0
       result += "\nBrak przecięć ścian dla wybranego źródła."
