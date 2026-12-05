@@ -21,7 +21,7 @@ module Laprafal
       tools = menu.add_submenu('Narzędzia pomocnicze')
       tools.add_item('Diagnostyka ciężkich komponentów') { Laprafal::DraftToolDiagnostics.run }
       tools.add_item('Dziedziczenie tagów po rodzicu') { Laprafal::DraftToolTagTool.run }
-      tools.add_item('Nieoznakowane → DO_UKRYCIA') { Laprafal::DraftToolTagTool.assign_untagged }
+      tools.add_item('DO_UKRYCIA według folderów') { Laprafal::DraftToolTagTool.assign_untagged }
       @registered = true
     end
   end
