@@ -75,13 +75,14 @@ def self.configure_documentation_scene(model,group,tag)
       page = model.pages.add('DT – Rzut podstawowy',flags)
       raise 'Nie udało się utworzyć sceny dokumentacji.' unless page
       page.set_attribute('DraftTool','documentation_scene',true)
+      page.include_in_animation = false
       raise 'Nie udało się zapisać ustawień sceny.' unless page.update(flags)
     ensure
       model.entities.active_section_plane = plane if plane
     end
     bounds = group.bounds
     center = bounds.center
-    height = [bounds.depth.to_f,bounds.width.to_f,1000.mm.to_f].max*1.15
+    height = [(bounds.max.y-bounds.min.y).to_f,(bounds.max.x-bounds.min.x).to_f,1000.mm.to_f].max*1.15
     cam = page.camera
     cam.set(Geom::Point3d.new(center.x,center.y,center.z+height*2),center,Geom::Vector3d.new(0,1,0))
     cam.perspective = false
