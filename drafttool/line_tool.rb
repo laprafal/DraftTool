@@ -15,12 +15,30 @@ module Laprafal
       selected = model.selection.to_a.select { |e| instance?(e) && !e.locked? && e.get_attribute('DraftTool','section_preview') != true && !e.get_attribute('DraftTool','line_test') }
       return UI.messagebox('Zaznacz jeden komponent lub grupę, np. stół z krzesłami.') unless selected.length == 1
       source = selected.first
-      options = UI.inputbox(['Kąt uproszczenia (°)', 'Metoda'], [20.0, 'Zmiękcz'], ['', 'Zmiękcz|Ukryj'], 'LineTool – optymalizacja linii')
+      options = UI.inputbox(['Kąt uproszczenia (°)', 'Metoda'], [20.0, 'Analiza bez kopiowania'], ['', 'Analiza bez kopiowania|Zmiękcz|Ukryj'], 'LineTool – optymalizacja linii')
       return unless options
       angle, method = options
       angle = angle.to_f
       return UI.messagebox('Kąt musi wynosić od 0 do 60°.') unless angle.between?(0,60)
       started = Process.clock_gettime(Process::CLOCK_MONOTONIC)
+      audit = {edges:0, faces:0, hidden:0, soft:0, hard:0, eligible:0, definitions:0}
+      begin
+        audit_definition(source.definition,angle*Math::PI/180.0,audit,{})
+      rescue StandardError => e
+        puts "[LineTool] Analiza przerwana: #{e.message}"
+        return
+      end
+      report = ["LineTool 0.2 – analiza definicji (bez zmian modelu)",
+        "Krawędzie: #{audit[:edges]} | powierzchnie: #{audit[:faces]}",
+        "Ukryte: #{audit[:hidden]} | zmiękczone: #{audit[:soft]} | twarde: #{audit[:hard]}",
+        "Krawędzie kwalifikujące się do uproszczenia: #{audit[:eligible]}",
+        "Unikalne definicje: #{audit[:definitions]}",
+        "Czas analizy: #{(Process.clock_gettime(Process::CLOCK_MONOTONIC)-started).round(3)} s"].join("\n")
+      puts "[LineTool] #{report}"
+      if audit[:eligible].zero? || method == 'Analiza bez kopiowania'
+        Sketchup.status_text = audit[:eligible].zero? ? 'LineTool: brak krawędzi do uproszczenia. Nie utworzono kopii.' : 'LineTool: analiza zakończona. Wynik w konsoli Ruby.'
+        return
+      end
       stats = {edges:0, visible:0, changed:0, faces:0, definitions:0, reused:0, locked:0}
       copies = {}
       model.start_operation('LineTool – kopia testowa',true)
@@ -48,8 +66,7 @@ module Laprafal
       end
       elapsed = Process.clock_gettime(Process::CLOCK_MONOTONIC)-started
       model.selection.clear
-      model.selection.add(copy)
-      report = ["LineTool 0.1 – kopia testowa",
+      report = ["LineTool 0.2 – kopia testowa",
         "Krawędzie w analizowanych definicjach: #{stats[:edges]}",
         "Powierzchnie: #{stats[:faces]}",
         "Widoczne twarde krawędzie przed: #{stats[:visible]}",
@@ -61,7 +78,40 @@ module Laprafal
         "Kopia znajduje się po prawej. Oryginał bez zmian.",
         "Liczba wielokątów nie została zmniejszona."].join("\n")
       puts "[LineTool] #{report}"
-      UI.messagebox(report)
+      Sketchup.status_text = 'LineTool: zakończono. Wynik w konsoli Ruby.'
+    end
+
+    def eligible_edge?(edge,angle)
+      return false if edge.hidden? || edge.soft?
+      faces = edge.faces
+      return false unless faces.length == 2
+      a,b = faces
+      return false if a.hidden? || b.hidden?
+      return false unless a.material == b.material && a.back_material == b.back_material && a.layer == b.layer
+      a.normal.angle_between(b.normal) <= angle+1e-8
+    end
+
+    def audit_definition(definition,angle,stats,seen)
+      return if seen[definition]
+      seen[definition] = true
+      stats[:definitions] += 1
+      entities = definition.entities
+      edges = entities.grep(Sketchup::Edge)
+      stats[:edges] += edges.length
+      raise 'Limit 2 mln krawędzi.' if stats[:edges] > 2_000_000
+      stats[:faces] += entities.grep(Sketchup::Face).length
+      edges.each do |e|
+        if e.hidden?
+          stats[:hidden] += 1
+        elsif e.soft?
+          stats[:soft] += 1
+        else
+          stats[:hard] += 1
+          stats[:eligible] += 1 if eligible_edge?(e,angle)
+        end
+      end
+      entities.grep(Sketchup::Group).each { |e| audit_definition(e.definition,angle,stats,seen) unless e.locked? }
+      entities.grep(Sketchup::ComponentInstance).each { |e| audit_definition(e.definition,angle,stats,seen) unless e.locked? }
     end
 
     def clean_instance(instance,angle,method,stats,copies)
@@ -88,12 +138,7 @@ module Laprafal
       edges.each do |edge|
         next if edge.hidden? || edge.soft?
         stats[:visible] += 1
-        faces = edge.faces
-        next unless faces.length == 2
-        a,b = faces
-        next if a.hidden? || b.hidden?
-        next unless a.material == b.material && a.back_material == b.back_material && a.layer == b.layer
-        next if a.normal.angle_between(b.normal) > angle+1e-8
+        next unless eligible_edge?(edge,angle)
         if method == 'Ukryj'
           edge.hidden = true
         else
