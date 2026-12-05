@@ -1,7 +1,7 @@
 # frozen_string_literal: true
 
 def self.version
-  '0.0.15-dev'
+  '0.0.16-dev'
 end
 
 def self.preview?(entity)
@@ -749,29 +749,48 @@ end
 # Isolated feasibility test: use LayOut's documented exploded vector output.
 # Save only a temporary SKP copy; do not alter camera, styles, or source geometry.
 # Temporary visibility change only during saving; no original geometry deleted.
+def self.hidden_tag_ancestor?(tag)
+  folder = tag.folder
+  while folder
+    return true unless folder.visible?
+    folder = folder.folder
+  end
+  false
+end
+
 def self.save_filtered_copy(model,path,omitted)
-  return model.save_copy(path) if omitted.empty?
+  # A hidden folder does not change its children's individual visibility.
+  # Explicitly flatten inherited visibility into the temporary SKP.
+  tags = model.layers.to_a.select { |tag| tag.visible? && hidden_tag_ancestor?(tag) }
+  diagnostic = Laprafal::DraftToolDiagnostics
+  diagnostic.write("TAGI | #{tags.length} indywidualnie włączonych tagów w ukrytych folderach")
+  tags.each { |tag| diagnostic.write("TAG UKRYTY W KOPII | #{tag.name}", console: false) }
+  return model.save_copy(path) if omitted.empty? && tags.empty?
   entities = omitted.map { |obj| obj[:entity] }
   raise 'Stan obiektów zmienił się po audycie.' unless entities.all? { |e| e.valid? && !e.hidden? }
+  raise 'Aktywny tag znajduje się w ukrytym folderze; ustaw Nieoznakowane jako aktywny.' if tags.include?(model.active_layer)
   pids = entities.map(&:persistent_id)
   opened = model.start_operation('DraftTool – tymczasowy filtr kopii',true)
   raise 'Nie udało się otworzyć operacji filtrowania.' unless opened
   begin
+    tags.each { |tag| tag.visible = false }
+    raise 'Nie udało się wyłączyć wszystkich tagów do kopii.' if tags.any?(&:visible?)
     entities.each { |e| e.hidden = true }
     model.save_copy(path)
   ensure
     begin
       model.abort_operation
     ensure
-      # Check restoration even if saving or undo failed.
+      tags.each { |tag| tag.visible = true if tag.valid? && !tag.visible? }
       pids.each do |pid|
         e = model.find_entity_by_persistent_id(pid)
         e.hidden = false if e && e.valid? && e.hidden?
       end
-      unless pids.all? { |pid| e = model.find_entity_by_persistent_id(pid); e && e.valid? && !e.hidden? }
-        raise 'Nie udało się przywrócić widoczności wszystkich obiektów. Sprawdź model.'
+      unless tags.all? { |tag| tag.valid? && tag.visible? } &&
+             pids.all? { |pid| e = model.find_entity_by_persistent_id(pid); e && e.valid? && !e.hidden? }
+        raise 'Nie udało się przywrócić widoczności wszystkich tagów lub obiektów. Sprawdź model.'
       end
-      Laprafal::DraftToolDiagnostics.write('FILTR OK – przywrócono widoczność oryginału')
+      diagnostic.write("FILTR OK – przywrócono widoczność oryginału (#{tags.length} tagów, #{pids.length} obiektów)")
     end
   end
 end
