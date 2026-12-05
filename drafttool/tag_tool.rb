@@ -178,15 +178,5 @@ module Laprafal
       UI.messagebox("TagTool: #{e.message}")
     end
 
-    # Separate registration guard permits hot reload of older TagTool versions.
-    unless @untagged_registered
-      UI.menu('Extensions').add_item('TagTool – Nieoznakowane → DO_UKRYCIA') { Laprafal::DraftToolTagTool.assign_untagged }
-      @untagged_registered = true
-    end
-
-    unless @registered
-      UI.menu('Extensions').add_item('TagTool – dziedziczenie tagów') { Laprafal::DraftToolTagTool.run }
-      @registered = true
-    end
   end
 end
