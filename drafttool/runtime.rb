@@ -1,7 +1,7 @@
 # frozen_string_literal: true
 
 def self.version
-  '0.0.24-dev'
+  '0.0.25-dev'
 end
 
 def self.preview?(entity)
@@ -34,10 +34,22 @@ end
 def self.run_vector
   model = Sketchup.active_model
   z = view_height(model, require_section: false)
-  input = UI.inputbox(['Limit powierzchni na obiekt (0 = wszystkie)', 'Zachowaj kopię diagnostyczną SKP'], [0, 'Nie'], ['', 'Nie|Tak'], 'DraftTool – rzut wektorowy')
+  selected = model.selection.to_a.select { |e| !preview?(e) && (e.is_a?(Sketchup::Face) || e.is_a?(Sketchup::Group) || e.is_a?(Sketchup::ComponentInstance)) }
+  plane = model.entities.active_section_plane
+  choices = ['Geometria luzem', 'Zaznaczone ściany', 'Brak']
+  # Tag names are offered explicitly, not guessed from room names.
+  tag_choices = model.layers.to_a.reject { |tag| tag == model.layers[0] || tag.name.include?('|') }.sort_by(&:name).to_h { |tag| ["Tag: #{tag.name}",tag] }
+  choices.concat(tag_choices.keys) if plane
+  default_hatch = plane ? (selected.empty? ? 'Geometria luzem' : 'Zaznaczone ściany') : 'Brak'
+  input = UI.inputbox(['Limit powierzchni na obiekt (0 = wszystkie)', 'Kreskowanie – źródło ścian', 'Rozstaw kreskowania (mm)', 'Zachowaj kopię diagnostyczną SKP'], [0,default_hatch,70.0,'Nie'], ['',choices.join('|'),'','Nie|Tak'], 'DraftTool – rzut wektorowy')
   return 'Anulowano.' unless input
-  limit = input.first.to_i
+  limit,mode,spacing,keep_copy = input
+  limit = limit.to_i
+  spacing = spacing.to_f
   return 'Limit nie może być ujemny.' if limit < 0
+  return 'Rozstaw kreskowania musi wynosić od 10 do 500 mm.' if mode != 'Brak' && !spacing.between?(10,500)
+  return 'Kreskowanie wymaga aktywnego poziomego przekroju. Włącz przekrój lub wybierz Brak.' if mode != 'Brak' && !plane
+  return 'Najpierw zaznacz grupy lub powierzchnie ścian na głównym poziomie modelu.' if mode == 'Zaznaczone ściany' && selected.empty?
   diagnostic = Laprafal::DraftToolDiagnostics
   diagnostic.start(model, 'Rzut wektorowy', open_console: false)
   omitted = []
@@ -48,7 +60,8 @@ def self.run_vector
     diagnostic.write("FILTR | limit #{limit} pow. | pominiętych #{omitted.length}")
     omitted.each { |obj| diagnostic.write("POMINIĘTY #{obj[:name]} | #{obj[:faces]} pow.", console: false) }
   end
-  result = native_vector_test(model,z,omitted,input.last == 'Tak')
+  hatch,warning = vector_wall_hatch(model,z,mode,spacing,selected,tag_choices[mode],omitted)
+  result = native_vector_test(model,z,omitted,keep_copy == 'Tak',hatch,warning)
   diagnostic.write(result)
   result
 rescue StandardError, ScriptError => e
