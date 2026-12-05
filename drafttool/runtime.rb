@@ -1,7 +1,7 @@
 # frozen_string_literal: true
 
 def self.version
-  '0.0.20-dev'
+  '0.0.21-dev'
 end
 
 def self.preview?(entity)
@@ -802,62 +802,13 @@ def self.visibility_filter(model,omitted)
   hidden.keys
 end
 
-# Experimental tag inheritance for nested groups and component instances.
-# Inspect hidden branches too. A shared definition may occur under several
-# different parent tags; do not retag its children in that ambiguous case.
-def self.inherited_tag_plan(model)
-  base = model.layers[0]
-  contexts = {}
-  children = {}
-  queue = []
-  model.entities.grep(Sketchup::Group).concat(model.entities.grep(Sketchup::ComponentInstance)).each do |e|
-    next if preview?(e)
-    queue << [e.definition,e.layer]
-  end
-  cursor = 0
-  deadline = Process.clock_gettime(Process::CLOCK_MONOTONIC)+25.0
-  while cursor < queue.length
-    raise 'Limit analizy dziedziczenia tagów. Model bez zmian.' if cursor > 100_000 || Process.clock_gettime(Process::CLOCK_MONOTONIC) > deadline
-    definition,tag = queue[cursor]
-    cursor += 1
-    tags = (contexts[definition] ||= {})
-    next if tags.key?(tag)
-    tags[tag] = true
-    nested = (children[definition] ||= definition.entities.grep(Sketchup::Group).concat(definition.entities.grep(Sketchup::ComponentInstance)))
-    nested.each do |e|
-      queue << [e.definition, e.layer == base ? tag : e.layer]
-    end
-  end
-  changes = {}
-  ambiguous = 0
-  contexts.each do |definition,tags|
-    if tags.length != 1
-      ambiguous += 1
-      next
-    end
-    tag = tags.keys.first
-    next if tag == base
-    children[definition].each { |e| changes[e] = tag if e.layer == base }
-  end
-  diagnostic = Laprafal::DraftToolDiagnostics
-  diagnostic.write("DZIEDZICZENIE | #{changes.length} nieoznakowanych grup/komponentów | #{ambiguous} definicji ze sprzecznymi tagami rodziców (pominięte)")
-  changes.values.tally.each { |tag,n| diagnostic.write("DZIEDZICZENIE | #{tag.name} | #{n}") }
-  changes
-end
-
 def self.save_filtered_copy(model,path,omitted)
-  changes = inherited_tag_plan(model)
   entities = visibility_filter(model,omitted)
-  # Explicitly hide newly tagged groups even inside already hidden parents.
-  entities = (entities + changes.keys.select { |e| tag = changes[e]; !e.hidden? && (!tag.visible? || hidden_tag_ancestor?(tag)) }).uniq
-  return model.save_copy(path) if entities.empty? && changes.empty?
+  return model.save_copy(path) if entities.empty?
   diagnostic = Laprafal::DraftToolDiagnostics
-  original_tags = changes.keys.to_h { |e| [e,e.layer] }
-  opened = model.start_operation('DraftTool – tymczasowe dziedziczenie tagów',true)
+  opened = model.start_operation('DraftTool – tymczasowy filtr widoczności',true)
   raise 'Nie udało się otworzyć operacji filtrowania.' unless opened
   begin
-    changes.each { |e,tag| e.layer = tag }
-    raise 'Nie udało się przypisać odziedziczonych tagów.' unless changes.all? { |e,tag| e.layer == tag }
     entities.each { |e| e.hidden = true }
     raise 'Nie udało się jawnie ukryć wszystkich elementów.' unless entities.all?(&:hidden?)
     model.save_copy(path)
@@ -865,13 +816,11 @@ def self.save_filtered_copy(model,path,omitted)
     begin
       model.abort_operation
     ensure
-      original_tags.each { |e,tag| e.layer = tag if e.valid? && e.layer != tag }
       entities.each { |e| e.hidden = false if e.valid? && e.hidden? }
-      unless original_tags.all? { |e,tag| e.valid? && e.layer == tag } &&
-             entities.all? { |e| e.valid? && !e.hidden? }
-        raise 'Nie udało się przywrócić tagów lub widoczności. Sprawdź model.'
+      unless entities.all? { |e| e.valid? && !e.hidden? }
+        raise 'Nie udało się przywrócić widoczności wszystkich elementów. Sprawdź model.'
       end
-      diagnostic.write("FILTR OK – przywrócono #{original_tags.length} tagów i #{entities.length} stanów widoczności oryginału")
+      diagnostic.write("FILTR OK – przywrócono #{entities.length} elementów oryginału")
     end
   end
 end
@@ -1033,3 +982,5 @@ end
 load File.join(File.dirname(__FILE__), 'line_tool.rb')
 
 load File.join(File.dirname(__FILE__), 'diagnostics.rb')
+
+load File.join(File.dirname(__FILE__), 'tag_tool.rb')
