@@ -81,7 +81,7 @@ def self.configure_documentation_scene(model,group,tag)
     end
     bounds = group.bounds
     center = bounds.center
-    height = [bounds.height.to_f,bounds.width.to_f,1000.mm.to_f].max*1.15
+    height = [bounds.depth.to_f,bounds.width.to_f,1000.mm.to_f].max*1.15
     cam = page.camera
     cam.set(Geom::Point3d.new(center.x,center.y,center.z+height*2),center,Geom::Vector3d.new(0,1,0))
     cam.perspective = false
