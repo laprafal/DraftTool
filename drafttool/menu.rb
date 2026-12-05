@@ -13,10 +13,20 @@ module Laprafal
 
     def register(runtime)
       @runtime = runtime
-      return if @registered
+      if @registered
+        unless @publish_registered
+          # A legacy menu has no saved handle. Keep publishing available
+          # immediately; after restart it is inside the DraftTool submenu.
+          UI.menu('Extensions').add_item('DraftTool – Publikuj dokumentację') { execute(:run_publish) }
+          @publish_registered = true
+        end
+        return
+      end
       menu = UI.menu('Extensions').add_submenu('DraftTool')
       menu.add_item('Generuj rzut wektorowy') { execute(:run_vector) }
       menu.add_item('Przekrój techniczny') { execute(:run_section) }
+      menu.add_item('Publikuj dokumentację') { execute(:run_publish) }
+      @publish_registered = true
       menu.add_separator
       tools = menu.add_submenu('Narzędzia pomocnicze')
       tools.add_item('Diagnostyka ciężkich komponentów') { Laprafal::DraftToolDiagnostics.run }
