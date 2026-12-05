@@ -66,7 +66,7 @@ def self.run_section
   tag_choices = model.layers.to_a.reject { |tag| tag == model.layers[0] || tag.name.include?('|') }.sort_by(&:name).to_h { |tag| ["Tag: #{tag.name}",tag] }
   choices.concat(tag_choices.keys)
   default = selected.empty? ? 'Geometria luzem' : 'Zaznaczone ściany'
-  input = UI.inputbox(['Źródło obrysu ścian', 'Widoczne krawędzie ścian poniżej przekroju'], [default,'Tak'], [choices.join('|'),'Tak|Nie'], 'DraftTool – przekrój i kreskowanie')
+  input = UI.inputbox(['Źródło obrysu ścian', 'Widoczne krawędzie ścian poniżej przekroju'], [default,'Tak'], [choices.join('|'),'Tak|Nie'], 'DraftTool – przekrój techniczny')
   return 'Anulowano.' unless input
   mode,below = input
   return 'Najpierw zaznacz grupy lub powierzchnie ścian na głównym poziomie modelu.' if mode == 'Zaznaczone ściany' && selected.empty?
@@ -91,7 +91,7 @@ def self.run_section
       end
     end
   end
-  diagnostic.write("ŹRÓDŁO KRESKOWANIA | #{mode} | zaznaczonych #{selected.length}")
+  diagnostic.write("ŹRÓDŁO OBRYSU | #{mode} | zaznaczonych #{selected.length}")
   started = Process.clock_gettime(Process::CLOCK_MONOTONIC)
   walk(model, model.entities, Geom::Transformation.new, [], z, tolerance, stats, segments, wall_segments, wall_source)
   diagnostic.write("PRZEKRÓJ | #{stats.inspect}")
