@@ -11,7 +11,15 @@ module Laprafal
       File.join(base, 'DraftTool', 'logs', 'diagnostyka.log')
     end
 
+    def show_console
+      SKETCHUP_CONSOLE.show
+    rescue StandardError
+      # Logging still works if the console cannot be opened automatically.
+    end
+
     def write(message)
+      timestamp = Time.now.strftime('%H:%M:%S.%L')
+      puts "[DraftTool #{timestamp}] #{message}"
       path = log_path
       FileUtils.mkdir_p(File.dirname(path))
       # Keep the last run after a crash, but bound long-term disk usage.
@@ -39,6 +47,7 @@ module Laprafal
     end
 
     def start(model, mode)
+      show_console
       write("===== NOWA SESJA | #{mode} | #{model.title} | SketchUp #{Sketchup.version} =====")
     end
 
@@ -84,7 +93,7 @@ module Laprafal
         end
       rescue StandardError => e
         failure = e.message
-        write("AUDYT PRZERWANY: #{failure}")
+        write("AUDYT PRZERWANY: #{e.full_message}")
       end
       ranked = rows.sort_by { |f,edges,_| -(f+edges) }
       detail = ranked.first(30).each_with_index.map { |(f,e,n),i| "#{i+1}. #{n} | #{f} powierzchni | #{e} krawędzi" }
@@ -104,8 +113,7 @@ module Laprafal
       model = Sketchup.active_model
       start(model,'Samodzielny audyt')
       report = audit(model)
-      puts report
-      UI.messagebox(report.lines.first(12).join + "\nPełny raport: #{log_path}")
+      Sketchup.status_text = "DraftTool: diagnostyka zakończona – raport w konsoli Ruby."
     end
 
     unless @registered
