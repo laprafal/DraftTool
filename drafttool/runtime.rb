@@ -1,7 +1,7 @@
 # frozen_string_literal: true
 
 def self.version
-  '0.0.25-dev'
+  '0.0.26-dev'
 end
 
 def self.preview?(entity)
@@ -74,12 +74,15 @@ def self.run_section
   z = view_height(model, require_section: true)
   selected = model.selection.to_a.select { |e| !preview?(e) && (e.is_a?(Sketchup::Face) || e.is_a?(Sketchup::Group) || e.is_a?(Sketchup::ComponentInstance)) }
   choices = ['Geometria luzem', 'Zaznaczone ściany', 'Brak']
-  input = UI.inputbox(['Źródło kreskowania ścian', 'Rozstaw kreskowania (mm)'], [choices.first,70.0], [choices.join('|'),''], 'DraftTool – przekrój i kreskowanie')
+  tag_choices = model.layers.to_a.reject { |tag| tag == model.layers[0] || tag.name.include?('|') }.sort_by(&:name).to_h { |tag| ["Tag: #{tag.name}",tag] }
+  choices.concat(tag_choices.keys)
+  default = selected.empty? ? 'Geometria luzem' : 'Zaznaczone ściany'
+  input = UI.inputbox(['Źródło kreskowania ścian', 'Rozstaw kreskowania (mm)'], [default,70.0], [choices.join('|'),''], 'DraftTool – przekrój i kreskowanie')
   return 'Anulowano.' unless input
   mode,spacing = input
   spacing = spacing.to_f
-  return 'Rozstaw kreskowania musi wynosić od 10 do 500 mm.' unless spacing.between?(10,500)
-  return 'Najpierw zaznacz grupy lub powierzchnie ścian na głównym poziomie modelu.' if mode == choices[1] && selected.empty?
+  return 'Rozstaw kreskowania musi wynosić od 10 do 500 mm.' if mode != 'Brak' && !spacing.between?(10,500)
+  return 'Najpierw zaznacz grupy lub powierzchnie ścian na głównym poziomie modelu.' if mode == 'Zaznaczone ściany' && selected.empty?
   diagnostic = Laprafal::DraftToolDiagnostics
   diagnostic.start(model, 'Przekrój i kreskowanie', open_console: false)
   tolerance = 0.01 / 25.4
@@ -88,29 +91,48 @@ def self.run_section
   wall_segments = Hash.new { |h,k| h[k] = [] }
   wall_source = lambda do |path|
     root = path.first
-    if mode == choices[0] && root.is_a?(Sketchup::Face)
+    if mode == 'Geometria luzem' && root.is_a?(Sketchup::Face)
       :loose
-    elsif mode == choices[1] && selected.include?(root)
+    elsif mode == 'Zaznaczone ściany' && selected.include?(root)
       root.is_a?(Sketchup::Face) ? :loose : root.persistent_id
+    elsif (tag = tag_choices[mode])
+      index = path.index { |e| e.layer == tag }
+      if index
+        prefix = path.first(index+1)
+        prefix.pop if prefix.last.is_a?(Sketchup::Face)
+        prefix.empty? ? :loose : prefix.map(&:persistent_id)
+      end
     end
   end
+  diagnostic.write("ŹRÓDŁO KRESKOWANIA | #{mode} | zaznaczonych #{selected.length}")
   started = Process.clock_gettime(Process::CLOCK_MONOTONIC)
   walk(model, model.entities, Geom::Transformation.new, [], z, tolerance, stats, segments, wall_segments, wall_source)
   diagnostic.write("PRZEKRÓJ | #{stats.inspect}")
   return 'Limit analizy przekroju – podgląd nie powstał.' if stats[:truncated]
   unique = unique_segments(segments,tolerance)
   return 'Nie znaleziono odcinków przekroju.' if unique.empty?
-  hatch,rejected = [],0
-  wall_segments.each_value do |cuts|
-    lines,odd = hatch_segments(unique_segments(cuts,tolerance),z,spacing/25.4,tolerance)
+  hatch,rejected,cut_count = [],0,0
+  wall_segments.each do |key,cuts|
+    wall_cuts = unique_segments(cuts,tolerance)
+    cut_count += wall_cuts.length
+    lines,odd = hatch_segments(wall_cuts,z,spacing/25.4,tolerance)
+    diagnostic.write("KRESKOWANIE | #{key.inspect} | #{wall_cuts.length} odcinków ścian | #{lines.length} kresek | #{odd} nieparzystych", console: false)
     hatch.concat(lines)
     rejected += odd
     return 'Limit kreskowania – zwiększ rozstaw.' if hatch.length > 20_000
   end
-  diagnostic.write("KRESKOWANIE | #{hatch.length} odcinków | #{rejected} niejednoznacznych linii")
+  diagnostic.write("KRESKOWANIE | #{mode} | #{cut_count} odcinków ścian | #{hatch.length} kresek | #{rejected} niejednoznacznych linii")
   count = draw_preview(model,unique,z,hatch)
-  result = "Przekrój gotowy: #{count} krawędzi.\nKreskowanie: #{hatch.length} odcinków.\nCzas: #{(Process.clock_gettime(Process::CLOCK_MONOTONIC)-started).round(1)} s."
-  result += "\nNie znaleziono ścian dla wybranego źródła kreskowania." if wall_segments.empty? && mode != 'Brak'
+  result = "Przekrój gotowy: #{count} krawędzi.\nKreskowanie: #{hatch.length} odcinków.\nŹródło: #{mode} (#{cut_count} odcinków ścian).\nCzas: #{(Process.clock_gettime(Process::CLOCK_MONOTONIC)-started).round(1)} s."
+  if mode != 'Brak'
+    if cut_count == 0
+      result += "\nBrak przecięć ścian dla wybranego źródła."
+    elsif hatch.empty?
+      result += "\nBrak kreskowania mimo odcinków ścian. Nieparzyste linie: #{rejected}. Sprawdź zamknięcie konturów i rozstaw."
+    elsif rejected > 0
+      result += "\nPominięte niejednoznaczne linie: #{rejected}."
+    end
+  end
   result
 rescue StandardError, ScriptError => e
   Laprafal::DraftToolDiagnostics.write(e.full_message)
