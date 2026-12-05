@@ -1,7 +1,7 @@
 # frozen_string_literal: true
 
 def self.version
-  '0.0.11-dev'
+  '0.0.12-dev'
 end
 
 def self.preview?(entity)
@@ -28,7 +28,15 @@ def self.smoke_test
   input = UI.inputbox(['Źródło kreskowania ścian', 'Rozstaw kreskowania (mm)', 'Obrysy wyposażenia', 'Dokładność próbkowania (mm)', 'Metoda obrysów'], [default, 70.0, 'Tak', 10.0, 'Wektory natywne – test'], [choices.join('|'), '', 'Tak|Nie', '', 'Wektory natywne – test|Proxy – przelicz|Proxy – użyj ostatnich|Poprzedni algorytm'], 'DraftTool – rzut techniczny')
   return 'Anulowano.' unless input
   mode, spacing, furniture, sampling, outline_method = input
-  return native_vector_test(model,z) if outline_method == 'Wektory natywne – test'
+  diagnostic = Laprafal::DraftToolDiagnostics
+  diagnostic.start(model, outline_method)
+  diagnostic.audit(model)
+  diagnostic.write("START generowania | przekrój #{(z*25.4).round(2)} mm")
+  if outline_method == 'Wektory natywne – test'
+    result = native_vector_test(model,z)
+    diagnostic.write(result)
+    return result
+  end
   sampling = sampling.to_f
   return 'Dokładność próbkowania musi wynosić od 5 do 50 mm.' unless sampling.between?(5,50)
   spacing = spacing.to_f
@@ -44,7 +52,9 @@ def self.smoke_test
     end
   end
   started = Process.clock_gettime(Process::CLOCK_MONOTONIC)
+  diagnostic.write('START obliczania przecięć')
   walk(model, model.entities, Geom::Transformation.new, [], z, tolerance, stats, segments, wall_segments, wall_source)
+  diagnostic.write("KONIEC obliczania przecięć | #{stats[:visited]} elementów")
   elapsed = Process.clock_gettime(Process::CLOCK_MONOTONIC) - started
   unique = unique_segments(segments, tolerance)
   report = [
@@ -60,6 +70,7 @@ def self.smoke_test
   ].join("\n")
   return report + "\nOsiągnięto limit. Nie wygenerowano podglądu." if stats[:truncated]
   return report + "\nNie znaleziono odcinków przekroju." if unique.empty?
+  diagnostic.write('START kreskowania')
   hatch, rejected = [], 0
   wall_segments.each_value do |cuts|
     lines, odd = hatch_segments(unique_segments(cuts, tolerance), z, spacing / 25.4, tolerance)
@@ -69,18 +80,27 @@ def self.smoke_test
   end
   report += "\nOdcinki kreskowania: #{hatch.length}\nPominięte niejednoznaczne linie kreskowania: #{rejected}"
   report += "\nNie znaleziono przekrojów ścian dla wybranego źródła." if wall_segments.empty? && mode != 'Brak'
+  diagnostic.write('KONIEC kreskowania')
   outlines = []
   if furniture == 'Tak'
+    diagnostic.write('START obrysów wyposażenia')
     outlines, detail = if outline_method == 'Poprzedni algorytm'
       furniture_outlines(model, z, sampling/25.4, wall_segments.keys)
     else
       proxy_outlines(model, z, sampling/25.4, wall_segments.keys, outline_method == 'Proxy – użyj ostatnich')
     end
     report += "\n" + detail
+    diagnostic.write(detail)
+    diagnostic.write("KONIEC obrysów wyposażenia")
   end
   return report + "\nAnulowano podgląd." unless UI.messagebox(report + "\n\nWygenerować podgląd po prawej stronie modelu?", MB_YESNO) == IDYES
+  diagnostic.write('START tworzenia geometrii podglądu')
   count = draw_preview(model, unique, z, hatch, outlines)
+  diagnostic.write("KONIEC tworzenia podglądu | #{count} krawędzi")
   report + "\nUtworzono podgląd: #{count} krawędzi przekroju. Dopasuj widok do całości modelu. Cofnij, aby przywrócić poprzedni stan."
+rescue StandardError, ScriptError => e
+  Laprafal::DraftToolDiagnostics.write("BŁĄD #{e.full_message}")
+  raise
 end
 
 def self.walk(model, entities, transform, path, z, tolerance, stats, segments, wall_segments, wall_source)
@@ -106,7 +126,11 @@ def self.walk(model, entities, transform, path, z, tolerance, stats, segments, w
         stats[:skipped] += 1
         next
       end
+      traced = path.empty? || entity.definition.entities.length >= 10_000
+      desc = entity_path.map { |e| Laprafal::DraftToolDiagnostics.description(e) }.join(' > ') if traced
+      Laprafal::DraftToolDiagnostics.write("PRZEKRÓJ START #{desc}") if traced
       walk(model, entity.definition.entities, child_transform, entity_path, z, tolerance, stats, segments, wall_segments, wall_source)
+      Laprafal::DraftToolDiagnostics.write("PRZEKRÓJ #{stats[:truncated] ? 'LIMIT' : 'OK'} #{desc}") if traced
       break if stats[:truncated]
     else
       stats[:faces] += 1
@@ -700,20 +724,26 @@ def self.native_vector_test(model,z)
   report = []
   Dir.mktmpdir('drafttool-vector-') do |dir|
     path = File.join(dir,'source.skp')
+    Laprafal::DraftToolDiagnostics.write('WEKTORY START zapisu kopii SKP')
     return 'Nie udało się zapisać kopii testowej.' unless model.save_copy(path)
+    Laprafal::DraftToolDiagnostics.write('WEKTORY OK zapis kopii SKP; START tworzenia viewportu')
     saved = Process.clock_gettime(Process::CLOCK_MONOTONIC)
     viewport = Layout::SketchUpModel.new(path, Geom::Bounds2d.new(0,0,10,10))
     viewport.current_scene = 0
     viewport.perspective = false
     viewport.render_mode = Layout::SketchUpModel::VECTOR_RENDER
     viewport.display_background = false
+    Laprafal::DraftToolDiagnostics.write('WEKTORY START renderowania natywnego')
     viewport.render
+    Laprafal::DraftToolDiagnostics.write('WEKTORY OK renderowanie; START pobierania ścieżek')
     rendered = Process.clock_gettime(Process::CLOCK_MONOTONIC)
     exploded = viewport.entities
+    Laprafal::DraftToolDiagnostics.write('WEKTORY OK pobranie ścieżek; START odczytu odcinków')
     counts = Hash.new(0)
     types = Hash.new(0)
     raw = []
     read_native_paths(exploded, counts, types, raw)
+    Laprafal::DraftToolDiagnostics.write("WEKTORY OK odczyt #{raw.length} odcinków")
     # Calibrate inverse orthographic projection from three known world points.
     unit = 1000.mm.to_f
     origin = viewport.model_to_paper_point(Geom::Point3d.new(0,0,z))
@@ -757,6 +787,7 @@ def self.native_vector_test(model,z)
   count = draw_preview(model,lines,z,[],[])
   result+"\nUtworzono podgląd natywny: #{count} krawędzi."
 rescue StandardError, ScriptError => e
+  Laprafal::DraftToolDiagnostics.write("WEKTORY BŁĄD #{e.full_message}")
   "Test wektorów nie powiódł się: #{e.class}: #{e.message}\n#{Array(e.backtrace).first(5).join("\n")}"
 end
 
@@ -793,3 +824,5 @@ end
 
 # Register the independent development tool once; subsequent reloads refresh its methods.
 load File.join(File.dirname(__FILE__), 'line_tool.rb')
+
+load File.join(File.dirname(__FILE__), 'diagnostics.rb')
