@@ -1,7 +1,7 @@
 # frozen_string_literal: true
 
 def self.version
-  '0.0.10-dev'
+  '0.0.11-dev'
 end
 
 def self.preview?(entity)
@@ -790,3 +790,6 @@ def self.read_native_paths(entity,counts,types,raw)
     end
   end
 end
+
+# Register the independent development tool once; subsequent reloads refresh its methods.
+load File.join(File.dirname(__FILE__), 'line_tool.rb')
