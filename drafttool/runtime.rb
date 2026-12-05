@@ -1,7 +1,7 @@
 # frozen_string_literal: true
 
 def self.version
-  '0.0.16-dev'
+  '0.0.17-dev'
 end
 
 def self.preview?(entity)
@@ -759,38 +759,56 @@ def self.hidden_tag_ancestor?(tag)
 end
 
 def self.save_filtered_copy(model,path,omitted)
-  # A hidden folder does not change its children's individual visibility.
-  # Explicitly flatten inherited visibility into the temporary SKP.
   tags = model.layers.to_a.select { |tag| tag.visible? && hidden_tag_ancestor?(tag) }
   diagnostic = Laprafal::DraftToolDiagnostics
   diagnostic.write("TAGI | #{tags.length} indywidualnie włączonych tagów w ukrytych folderach")
-  tags.each { |tag| diagnostic.write("TAG UKRYTY W KOPII | #{tag.name}", console: false) }
-  return model.save_copy(path) if omitted.empty? && tags.empty?
   entities = omitted.map { |obj| obj[:entity] }
   raise 'Stan obiektów zmienił się po audycie.' unless entities.all? { |e| e.valid? && !e.hidden? }
   raise 'Aktywny tag znajduje się w ukrytym folderze; ustaw Nieoznakowane jako aktywny.' if tags.include?(model.active_layer)
   pids = entities.map(&:persistent_id)
-  opened = model.start_operation('DraftTool – tymczasowy filtr kopii',true)
+  pages = model.pages
+  original_pages = pages.to_a
+  original_selected = pages.selected_page
+  original_visibility = model.layers.to_a.to_h { |tag| [tag, tag.visible?] }
+  page = nil
+  opened = model.start_operation('DraftTool – tymczasowa scena kopii',true)
   raise 'Nie udało się otworzyć operacji filtrowania.' unless opened
   begin
     tags.each { |tag| tag.visible = false }
     raise 'Nie udało się wyłączyć wszystkich tagów do kopii.' if tags.any?(&:visible?)
     entities.each { |e| e.hidden = true }
-    model.save_copy(path)
+    desired = model.layers.to_a.to_h { |tag| [tag, tag.visible?] }
+    page = pages.add('DraftTool_TEMP_RENDER', PAGE_USE_ALL)
+    raise 'Nie udało się utworzyć sceny testowej.' unless page
+    # New-scene tag defaults can override visibility; explicitly capture it.
+    raise 'Nie udało się zapisać ustawień sceny.' unless page.update(PAGE_USE_ALL)
+    desired.each { |tag, visible| page.set_visibility(tag, visible) }
+    index = pages.to_a.index(page)
+    raise 'Nie znaleziono sceny testowej.' unless index
+    diagnostic.write("SCENA KOPII | #{page.name} | indeks LayOut #{index+1} | #{desired.count { |_,v| !v }} wyłączonych tagów")
+    model.save_copy(path) ? index+1 : nil
   ensure
     begin
       model.abort_operation
     ensure
-      tags.each { |tag| tag.visible = true if tag.valid? && !tag.visible? }
+      # Check that the temporary scene and visibility did not leak into source.
+      if page && pages.to_a.include?(page)
+        pages.erase(page)
+      end
+      original_visibility.each { |tag,visible| tag.visible = visible if tag.valid? && tag.visible? != visible }
       pids.each do |pid|
         e = model.find_entity_by_persistent_id(pid)
         e.hidden = false if e && e.valid? && e.hidden?
       end
-      unless tags.all? { |tag| tag.valid? && tag.visible? } &&
+      unless pages.to_a == original_pages &&
+             original_visibility.all? { |tag,v| tag.valid? && tag.visible? == v } &&
              pids.all? { |pid| e = model.find_entity_by_persistent_id(pid); e && e.valid? && !e.hidden? }
-        raise 'Nie udało się przywrócić widoczności wszystkich tagów lub obiektów. Sprawdź model.'
+        raise 'Nie udało się przywrócić stanu oryginału. Sprawdź sceny, tagi i obiekty.'
       end
-      diagnostic.write("FILTR OK – przywrócono widoczność oryginału (#{tags.length} tagów, #{pids.length} obiektów)")
+      if pages.selected_page != original_selected
+        diagnostic.write('UWAGA: zmieniła się aktywna scena; nie przełączam jej automatycznie, aby nie nadpisać bieżącego widoku.')
+      end
+      diagnostic.write("FILTR OK – przywrócono tagi i obiekty; scena tymczasowa usunięta (#{tags.length} tagów, #{pids.length} obiektów)")
     end
   end
 end
@@ -807,11 +825,14 @@ def self.native_vector_test(model,z,omitted=[])
   Dir.mktmpdir('drafttool-vector-') do |dir|
     path = File.join(dir,'source.skp')
     Laprafal::DraftToolDiagnostics.write('WEKTORY START zapisu kopii SKP')
-    return 'Nie udało się zapisać kopii testowej.' unless save_filtered_copy(model,path,omitted)
+    scene_index = save_filtered_copy(model,path,omitted)
+    return 'Nie udało się zapisać kopii testowej.' unless scene_index
     Laprafal::DraftToolDiagnostics.write('WEKTORY OK zapis kopii SKP; START tworzenia viewportu')
     saved = Process.clock_gettime(Process::CLOCK_MONOTONIC)
     viewport = Layout::SketchUpModel.new(path, Geom::Bounds2d.new(0,0,10,10))
-    viewport.current_scene = 0
+    viewport.current_scene = scene_index
+    viewport.reset_layers
+    Laprafal::DraftToolDiagnostics.write("WEKTORY SCENA | #{viewport.current_scene} | zmienione tagi: #{viewport.layers_modified?}")
     viewport.perspective = false
     viewport.render_mode = Layout::SketchUpModel::VECTOR_RENDER
     viewport.display_background = false
