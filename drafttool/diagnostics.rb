@@ -46,8 +46,8 @@ module Laprafal
       "#{name.gsub(/[\r\n]/,' ')} [PID #{e.persistent_id}; tag #{e.layer.name}]"
     end
 
-    def start(model, mode)
-      show_console
+    def start(model, mode, open_console: true)
+      show_console if open_console
       write("===== NOWA SESJA | #{mode} | #{model.title} | SketchUp #{Sketchup.version} =====")
     end
 
@@ -125,9 +125,5 @@ module Laprafal
       Sketchup.status_text = "DraftTool: diagnostyka zakończona – raport w konsoli Ruby."
     end
 
-    unless @registered
-      UI.menu('Extensions').add_item('DraftTool – diagnostyka ciężkich komponentów') { Laprafal::DraftToolDiagnostics.run }
-      @registered = true
-    end
   end
 end
