@@ -16,7 +16,7 @@ module Laprafal
       return if @registered
       menu = UI.menu('Extensions').add_submenu('DraftTool')
       menu.add_item('Generuj rzut wektorowy') { execute(:run_vector) }
-      menu.add_item('Przekrój i kreskowanie') { execute(:run_section) }
+      menu.add_item('Przekrój techniczny') { execute(:run_section) }
       menu.add_separator
       tools = menu.add_submenu('Narzędzia pomocnicze')
       tools.add_item('Diagnostyka ciężkich komponentów') { Laprafal::DraftToolDiagnostics.run }
