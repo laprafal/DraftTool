@@ -1,0 +1,4 @@
+*.rbz
+*.log
+.DS_Store
+.vscode/
