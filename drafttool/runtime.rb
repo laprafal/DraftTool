@@ -1,7 +1,7 @@
 # frozen_string_literal: true
 
 def self.version
-  '0.0.7-dev'
+  '0.0.8-dev'
 end
 
 def self.preview?(entity)
@@ -252,52 +252,106 @@ def self.furniture_outlines(model, z, step, wall_keys)
   return [[], summary + "\nNie znaleziono wyposażenia poniżej przekroju."] if roots.empty?
   bounds = Geom::BoundingBox.new
   roots.each { |r| bounds.add(r[:bounds]) }
-  # Use SketchUp's native picking engine instead of expanding millions
-  # of faces/edges. Start below the cut so geometry above it cannot occlude.
-  # Limit the grid and disclose the actual resolution.
+  # Start coarse and refine only cells near a label transition. A whole
+  # finished level is always retained; never use a partly sampled level.
+  requested_step = step
   width = bounds.width.to_f
   height = bounds.height.to_f
-  step = [step, width/350.0, height/350.0, Math.sqrt(width*height/30_000.0)].max
+  step = [requested_step*4.0, width/65.0, height/65.0, Math.sqrt(width*height/1800.0)].max
   x0 = bounds.min.x.to_f - step
   y0 = bounds.min.y.to_f - step
   w = (width/step).ceil + 3
   h = (height/step).ceil + 3
-  labels = Array.new(w*h, 0)
   candidates = {}
   roots.each_with_index do |root,i|
     candidates[root[:path].map(&:persistent_id)] = i+1
   end
-  seen_labels = {}
   hits = 0
   sampled = 0
+  matched = 0
+  levels = 0
+  stop_reason = nil
+  ray_limit = 9000
+  deadline = Process.clock_gettime(Process::CLOCK_MONOTONIC) + 12.0
   down = Geom::Vector3d.new(0,0,-1)
-  (0...h).each do |iy|
-    (0...w).each do |ix|
-      x = x0+(ix+0.5)*step
-      y = y0+(iy+0.5)*step
-      sampled += 1
-      hit = model.raytest([Geom::Point3d.new(x,y,z-0.1.mm),down], true)
-      next unless hit
-      point, path = hit
-      next unless point.z.to_f <= z
-      next unless path && !path.empty?
-      hits += 1
-      key = []
-      label = nil
-      path.each do |e|
-        break unless e.is_a?(Sketchup::Group) || e.is_a?(Sketchup::ComponentInstance)
-        key << e.persistent_id
-        label = candidates[key]
-        break if label
-      end
-      next unless label
-      labels[iy*w+ix] = label
-      seen_labels[label] = true
+  sample = lambda do |x,y|
+    if sampled >= ray_limit || (sampled % 32 == 0 && Process.clock_gettime(Process::CLOCK_MONOTONIC) > deadline)
+      throw :drafttool_sampling_budget, false
     end
-    if Process.clock_gettime(Process::CLOCK_MONOTONIC)-started > 25
-      return [[], summary + "\nPrzerwano próbkowanie po 25 s (#{sampled} promieni). Zwiększ krok próbkowania, np. do 30–50 mm."]
+    sampled += 1
+    hit = model.raytest([Geom::Point3d.new(x,y,z-0.1.mm),down], true)
+    next 0 unless hit
+    point, path = hit
+    next 0 unless point.z.to_f <= z && path && !path.empty?
+    hits += 1
+    key = []
+    label = nil
+    path.each do |e|
+      break unless e.is_a?(Sketchup::Group) || e.is_a?(Sketchup::ComponentInstance)
+      key << e.persistent_id
+      label = candidates[key]
+      break if label
     end
+    matched += 1 if label
+    label || 0
   end
+  labels = Array.new(w*h, 0)
+  complete = catch(:drafttool_sampling_budget) do
+    (0...h).each do |iy|
+      (0...w).each do |ix|
+        labels[iy*w+ix] = sample.call(x0+(ix+0.5)*step,y0+(iy+0.5)*step)
+      end
+    end
+    true
+  end
+  return [[], summary + "\nNie ukończono nawet zgrubnego próbkowania (#{sampled} promieni, #{matched} trafień w wyposażenie). Zwiększ krok próbkowania."] unless complete
+  levels = 1
+
+  while step > requested_step*1.25 && w*2 <= 650 && h*2 <= 650
+    # Compare each cell with its eight neighbours. A one-cell band on
+    # both sides of a boundary is then sampled at twice the resolution.
+    boundary = Array.new(w*h,false)
+    (0...h).each do |iy|
+      (0...w).each do |ix|
+        id = labels[iy*w+ix]
+        ((iy-1)..(iy+1)).each do |ny|
+          ((ix-1)..(ix+1)).each do |nx|
+            other = nx >= 0 && ny >= 0 && nx < w && ny < h ? labels[ny*w+nx] : 0
+            boundary[iy*w+ix] = true if id != other
+          end
+        end
+      end
+    end
+    needed = boundary.count(true)*4
+    break if needed.zero?
+    if sampled+needed > ray_limit
+      stop_reason = 'limit liczby promieni'
+      break
+    end
+    fw,fh = w*2,h*2
+    fine_step = step/2.0
+    fine = Array.new(fw*fh,0)
+    complete = catch(:drafttool_sampling_budget) do
+      (0...fh).each do |iy|
+        (0...fw).each do |ix|
+          parent = (iy/2)*w+ix/2
+          fine[iy*fw+ix] = if boundary[parent]
+            sample.call(x0+(ix+0.5)*fine_step,y0+(iy+0.5)*fine_step)
+          else
+            labels[parent]
+          end
+        end
+      end
+      true
+    end
+    unless complete
+      stop_reason = 'limit czasu lub liczby promieni'
+      break
+    end
+    labels,w,h,step = fine,fw,fh,fine_step
+    levels += 1
+  end
+  seen_labels = labels.uniq.reject(&:zero?)
   chains = grid_boundaries(labels,w,h)
   outlines = []
   chains.each do |chain|
@@ -311,7 +365,7 @@ def self.furniture_outlines(model, z, step, wall_keys)
     end
   end
   elapsed = Process.clock_gettime(Process::CLOCK_MONOTONIC)-started
-  [outlines, summary + "\nObiekty wyposażenia: #{roots.length}\nObiekty faktycznie trafione: #{seen_labels.length}\nPromienie: #{sampled} | trafienia: #{hits}\nRzeczywista dokładność próbkowania: #{(step*25.4).round(2)} mm\nOdcinki obrysów wyposażenia: #{outlines.length}\nCzas analizy wyposażenia: #{elapsed.round(3)} s"]
+  [outlines, summary + "\nObiekty wyposażenia: #{roots.length}\nObiekty faktycznie trafione: #{seen_labels.length}\nPromienie: #{sampled} | trafienia: #{hits} | wyposażenie: #{matched}\nPoziomy próbkowania: #{levels}\nKrok siatki przy konturach: #{(step*25.4).round(2)} mm\nZakończenie: #{stop_reason || 'ukończono dostępne poziomy'}\nOdcinki obrysów wyposażenia: #{outlines.length}\nCzas analizy wyposażenia: #{elapsed.round(3)} s"]
 rescue RuntimeError => e
   raise unless e.message.start_with?('Limit wyposażenia:')
   [[], (defined?(summary) && summary ? summary + "\n" : '') + e.message + ' (tylko przekrój i kreskowanie)']
