@@ -1,7 +1,7 @@
 # frozen_string_literal: true
 
 def self.version
-  '0.0.21-dev'
+  '0.0.22-dev'
 end
 
 def self.preview?(entity)
