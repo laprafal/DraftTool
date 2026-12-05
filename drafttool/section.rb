@@ -178,3 +178,51 @@ def self.draw_preview(model, segments, z, hatch)
 end
 
 
+
+# Hatch actual cut contours, not the projected furniture lines.
+# The same preview offset is applied to both vector and hatch groups.
+def self.vector_wall_hatch(model,z,mode,spacing,selected,tag,omitted)
+  return [[],nil] if mode == 'Brak'
+  tolerance = 0.01 / 25.4
+  skipped = omitted.map { |obj| obj[:entity] }.to_h { |e| [e,true] }
+  roots = model.entities.to_a.reject { |e| skipped.key?(e) || preview?(e) }
+  case mode
+  when 'Geometria luzem'
+    roots = roots.grep(Sketchup::Face)
+    source = lambda { |path| :loose }
+  when 'Zaznaczone ściany'
+    roots = roots.select { |e| selected.include?(e) }
+    source = lambda { |path| root = path.first; root.is_a?(Sketchup::Face) ? :loose : root.persistent_id }
+  else
+    raise 'Nie znaleziono wybranego tagu ścian.' unless tag
+    source = lambda do |path|
+      index = path.index { |e| e.layer == tag }
+      next nil unless index
+      # Combine raw faces in the same parent; keep distinct wall instances separate.
+      prefix = path.first(index+1)
+      prefix.pop if prefix.last.is_a?(Sketchup::Face)
+      prefix.empty? ? :loose : prefix.map(&:persistent_id)
+    end
+  end
+  stats = {visited: 0,faces: 0,skipped: 0,crossing: 0,truncated: false}
+  wall_segments = Hash.new { |h,k| h[k] = [] }
+  walk(model,roots,Geom::Transformation.new,[],z,tolerance,stats,[],wall_segments,source)
+  return [[], 'Nie wygenerowano kreskowania: limit analizy przekroju. Wybierz tylko grupy ścian.'] if stats[:truncated]
+  hatch,rejected = [],0
+  wall_segments.each_value do |cuts|
+    lines,odd = hatch_segments(unique_segments(cuts,tolerance),z,spacing/25.4,tolerance)
+    hatch.concat(lines)
+    rejected += odd
+    return [[], 'Nie wygenerowano kreskowania: przekroczono limit. Zwiększ rozstaw.'] if hatch.length > 20_000
+  end
+  Laprafal::DraftToolDiagnostics.write("KRESKOWANIE WEKTORÓW | #{mode} | #{hatch.length} odcinków | #{rejected} niejednoznacznych linii")
+  warning = if hatch.empty?
+    'Nie znaleziono zamkniętych przekrojów ścian. Wybierz właściwy tag albo zaznacz grupy ścian.'
+  elsif rejected > 0
+    "Kreskowanie częściowe: pominięto #{rejected} niejednoznacznych linii."
+  end
+  [hatch,warning]
+rescue StandardError => e
+  Laprafal::DraftToolDiagnostics.write("KRESKOWANIE BŁĄD | #{e.full_message}")
+  [[], "Nie wygenerowano kreskowania: #{e.message}"]
+end
