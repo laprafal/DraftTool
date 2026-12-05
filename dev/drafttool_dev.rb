@@ -33,7 +33,11 @@ module Laprafal
       candidate.module_eval(File.read(RUNTIME, encoding: 'UTF-8'), RUNTIME, 1)
       raise 'Missing runtime entry points' unless candidate.respond_to?(:version) && candidate.respond_to?(:smoke_test)
       @runtime = candidate
-      @loaded_commit = git('rev-parse', '--short', 'HEAD') rescue 'unknown'
+      @loaded_commit = begin
+        git('rev-parse', '--short', 'HEAD')
+      rescue StandardError
+        'unknown'
+      end
       log("Loaded #{@runtime.version} / #{@loaded_commit}")
       true
     rescue StandardError, ScriptError => e
