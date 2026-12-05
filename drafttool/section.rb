@@ -1,0 +1,180 @@
+# frozen_string_literal: true
+
+def self.walk(model, entities, transform, path, z, tolerance, stats, segments, wall_segments, wall_source)
+  current = nil
+  entities.each do |entity|
+    current = entity
+    if stats[:visited] >= 500_000
+      stats[:truncated] = true
+      break
+    end
+    stats[:visited] += 1
+    group = entity.is_a?(Sketchup::Group)
+    component = entity.is_a?(Sketchup::ComponentInstance)
+    face = entity.is_a?(Sketchup::Face)
+    next unless group || component || face
+    next if preview?(entity) || entity.hidden?
+    entity_path = path + [entity]
+    next unless model.drawing_element_visible?(entity_path)
+    if group || component
+      child_transform = transform * entity.transformation
+      bounds = entity.definition.bounds
+      next unless bounds.valid?
+      low, high = (0..7).map { |i| bounds.corner(i).transform(child_transform).z }.minmax
+      if z < low-tolerance || z > high+tolerance
+        stats[:skipped] += 1
+        next
+      end
+      traced = path.empty? || entity.definition.entities.length >= 10_000
+      desc = entity_path.map { |e| Laprafal::DraftToolDiagnostics.description(e) }.join(' > ') if traced
+      Laprafal::DraftToolDiagnostics.write("PRZEKRÓJ START #{desc}") if traced
+      walk(model, entity.definition.entities, child_transform, entity_path, z, tolerance, stats, segments, wall_segments, wall_source)
+      Laprafal::DraftToolDiagnostics.write("PRZEKRÓJ #{stats[:truncated] ? 'LIMIT' : 'OK'} #{desc}") if traced
+      break if stats[:truncated]
+    else
+      stats[:faces] += 1
+      low, high = entity.vertices.map { |v| v.position.transform(transform).z-z }.minmax
+      next if low > tolerance || high < -tolerance
+      next if low.abs <= tolerance && high.abs <= tolerance
+      cuts = face_segments(entity, transform, z, tolerance)
+      unless cuts.empty?
+        stats[:crossing] += 1
+        segments.concat(cuts)
+        key = wall_source.call(entity_path)
+        wall_segments[key].concat(cuts) if key
+      end
+    end
+  end
+rescue StandardError, ScriptError => e
+  unless stats[:error_logged]
+    stats[:error_logged] = true
+    context = path.dup
+    context << current if current && current.valid?
+    names = context.map do |item|
+      if item.is_a?(Sketchup::Group) || item.is_a?(Sketchup::ComponentInstance)
+        Laprafal::DraftToolDiagnostics.description(item)
+      else
+        "#{item.typename} [PID #{item.persistent_id}]"
+      end
+    end
+    Laprafal::DraftToolDiagnostics.write("PRZEKRÓJ BŁĄD | #{names.join(' > ')} | #{e.class}: #{e.message}")
+  end
+  raise
+end
+
+
+# Intersect all face boundary loops with the horizontal plane. Classify
+# each interval's midpoint in local coordinates to respect holes/concavity.
+def self.face_segments(face, transform, z, tolerance)
+  points = []
+  face.edges.each do |edge|
+    p = edge.start.position.transform(transform)
+    q = edge.end.position.transform(transform)
+    dp, dq = p.z-z, q.z-z
+    points << Geom::Point3d.new(p.x,p.y,z) if dp.abs <= tolerance
+    points << Geom::Point3d.new(q.x,q.y,z) if dq.abs <= tolerance
+    if (dp < -tolerance && dq > tolerance) || (dq < -tolerance && dp > tolerance)
+      t = dp/(dp-dq)
+      points << Geom::Point3d.new(p.x+(q.x-p.x)*t,p.y+(q.y-p.y)*t,z)
+    end
+  end
+  return [] if points.length < 2
+  xrange = points.map(&:x).minmax
+  yrange = points.map(&:y).minmax
+  axis = xrange[1]-xrange[0] >= yrange[1]-yrange[0] ? :x : :y
+  ordered = []
+  points.sort_by { |p| p.public_send(axis) }.each do |p|
+    ordered << p if ordered.empty? || ordered.last.distance(p) > tolerance
+  end
+  return [] if ordered.length < 2
+  inverse = transform.inverse
+  accepted = [Sketchup::Face::PointInside, Sketchup::Face::PointOnEdge, Sketchup::Face::PointOnVertex]
+  ordered.each_cons(2).filter_map do |p,q|
+    next if p.distance(q) <= tolerance
+    mid = Geom::Point3d.new((p.x+q.x)/2.0,(p.y+q.y)/2.0,z).transform(inverse)
+    [p,q] if accepted.include?(face.classify_point(mid))
+  end
+end
+
+def self.unique_segments(segments, tolerance)
+  unique = {}
+  segments.each do |p,q|
+    key = [p,q].map { |v| [(v.x/tolerance).round, (v.y/tolerance).round] }.sort
+    unique[key] ||= [p,q] unless key[0] == key[1]
+  end
+  unique.values
+end
+
+# Even-odd fill on independent wall cut contours, using a 45-degree
+# orthonormal basis. Half-open intervals avoid double-counting vertices.
+# Open/ambiguous rows are skipped rather than extending hatch outside walls.
+def self.hatch_segments(segments, z, spacing, tolerance)
+  return [[], 0] if segments.empty?
+  k = Math.sqrt(0.5)
+  rotated = segments.map do |p,q|
+    [p,q].map { |v| [(v.x.to_f + v.y.to_f)*k, (v.y.to_f - v.x.to_f)*k] }
+  end
+  min,max = rotated.flatten(1).map(&:last).minmax
+  first = (min/spacing - 0.37).ceil
+  last = (max/spacing - 0.37).floor
+  raise 'Zbyt wiele linii kreskowania. Zwiększ rozstaw.' if last-first > 10_000
+  lines, odd = [], 0
+  (first..last).each do |i|
+    v = (i+0.37)*spacing
+    hits = rotated.filter_map do |(u1,v1),(u2,v2)|
+      next unless (v1 <= v && v < v2) || (v2 <= v && v < v1)
+      u1 + (u2-u1)*(v-v1)/(v2-v1)
+    end.sort
+    if hits.length.odd?
+      odd += 1
+      next
+    end
+    hits.each_slice(2) do |u1,u2|
+      next if u2-u1 <= tolerance
+      lines << [Geom::Point3d.new((u1-v)*k,(u1+v)*k,z), Geom::Point3d.new((u2-v)*k,(u2+v)*k,z)]
+      raise 'Zbyt wiele odcinków kreskowania. Zwiększ rozstaw.' if lines.length > 20_000
+    end
+  end
+  [lines, odd]
+end
+
+def self.draw_preview(model, segments, z, hatch)
+  source_bounds = Geom::BoundingBox.new
+  old = model.entities.grep(Sketchup::Group).select { |g| preview?(g) }
+  model.entities.each do |e|
+    next unless e.is_a?(Sketchup::Face) || e.is_a?(Sketchup::Edge) || e.is_a?(Sketchup::Group) || e.is_a?(Sketchup::ComponentInstance)
+    next if preview?(e) || e.hidden?
+    source_bounds.add(e.bounds) if e.bounds.valid?
+  end
+  min_x = segments.flatten.map(&:x).min
+  max_x = source_bounds.valid? ? source_bounds.max.x : segments.flatten.map(&:x).max
+  dx = max_x-min_x+500.mm
+  model.start_operation('DraftTool – podgląd przekroju', true)
+  begin
+    group = model.entities.add_group
+    group.name = 'DraftTool – tymczasowy podgląd przekroju'
+    group.set_attribute('DraftTool','section_preview',true)
+    group.set_attribute('DraftTool','source_section_z_mm',z*25.4)
+    group.set_attribute('DraftTool','preview_offset_x_mm',dx*25.4)
+    segments.each do |p,q|
+      # Preview on the retained side of the usual top-down section.
+      group.entities.add_line([p.x+dx,p.y,z-1.mm],[q.x+dx,q.y,z-1.mm])
+    end
+    count = group.entities.grep(Sketchup::Edge).size
+    unless hatch.empty?
+      hatch_group = group.entities.add_group
+      hatch_group.name = 'DraftTool – kreskowanie ścian'
+      hatch.each do |p,q|
+        hatch_group.entities.add_line([p.x+dx,p.y,z-1.mm],[q.x+dx,q.y,z-1.mm])
+      end
+    end
+    model.entities.erase_entities(old) unless old.empty?
+    model.commit_operation
+    count
+  rescue StandardError
+    model.abort_operation
+    raise
+  end
+end
+
+
