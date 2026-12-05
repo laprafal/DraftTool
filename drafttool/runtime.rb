@@ -1,7 +1,7 @@
 # frozen_string_literal: true
 
 def self.version
-  '0.0.8-dev'
+  '0.0.9-dev'
 end
 
 def self.preview?(entity)
@@ -25,9 +25,9 @@ def self.smoke_test
   selected = model.selection.to_a.select { |e| !preview?(e) && (e.is_a?(Sketchup::Face) || e.is_a?(Sketchup::Group) || e.is_a?(Sketchup::ComponentInstance)) }
   choices = ['Geometria luzem', 'Zaznaczone ściany', 'Brak']
   default = choices[0]
-  input = UI.inputbox(['Źródło kreskowania ścian', 'Rozstaw kreskowania (mm)', 'Obrysy wyposażenia', 'Dokładność próbkowania (mm)'], [default, 70.0, 'Tak', 10.0], [choices.join('|'), '', 'Tak|Nie', ''], 'DraftTool – rzut techniczny')
+  input = UI.inputbox(['Źródło kreskowania ścian', 'Rozstaw kreskowania (mm)', 'Obrysy wyposażenia', 'Dokładność próbkowania (mm)', 'Metoda obrysów'], [default, 70.0, 'Tak', 10.0, 'Proxy – przelicz'], [choices.join('|'), '', 'Tak|Nie', '', 'Proxy – przelicz|Proxy – użyj ostatnich|Poprzedni algorytm'], 'DraftTool – rzut techniczny')
   return 'Anulowano.' unless input
-  mode, spacing, furniture, sampling = input
+  mode, spacing, furniture, sampling, outline_method = input
   sampling = sampling.to_f
   return 'Dokładność próbkowania musi wynosić od 5 do 50 mm.' unless sampling.between?(5,50)
   spacing = spacing.to_f
@@ -70,7 +70,11 @@ def self.smoke_test
   report += "\nNie znaleziono przekrojów ścian dla wybranego źródła." if wall_segments.empty? && mode != 'Brak'
   outlines = []
   if furniture == 'Tak'
-    outlines, detail = furniture_outlines(model, z, sampling/25.4, wall_segments.keys)
+    outlines, detail = if outline_method == 'Poprzedni algorytm'
+      furniture_outlines(model, z, sampling/25.4, wall_segments.keys)
+    else
+      proxy_outlines(model, z, sampling/25.4, wall_segments.keys, outline_method == 'Proxy – użyj ostatnich')
+    end
     report += "\n" + detail
   end
   return report + "\nAnulowano podgląd." unless UI.messagebox(report + "\n\nWygenerować podgląd po prawej stronie modelu?", MB_YESNO) == IDYES
@@ -497,4 +501,186 @@ def self.simplify_grid(pts,epsilon)
     end
   end
   keep.keys.sort.map { |i| pts[i] }
+end
+
+
+# Experimental technical proxy. Split the work into overlapping XY regions,
+# sample each region separately, and retain only complete regions. No source
+# geometry is edited. Cache is session-local and reuse is explicitly requested.
+def self.proxy_outlines(model,z,requested,wall_keys,reuse)
+  started = Process.clock_gettime(Process::CLOCK_MONOTONIC)
+  roots = []
+  discovery = {seen: 0, hidden: 0, walls: 0, above: 0, nested: 0, partial: 0, visited: 0}
+  collect_furniture(model,model.entities,Geom::Transformation.new,[],z,wall_keys,roots,discovery)
+  return [[], 'Proxy: nie znaleziono wyposażenia.'] if roots.empty?
+  # This signature checks candidates, transforms, cut height, visibility
+  # and definition GUIDs, but is not a full scene/occluder fingerprint.
+  key = [model, z.round(6), requested.round(6), wall_keys.sort_by(&:to_s),
+    roots.map { |r| [r[:path].map(&:persistent_id), r[:path].map { |e| e.definition.guid },
+                     r[:transform].to_a, r[:bounds].min.to_a, r[:bounds].max.to_a] }]
+  if reuse && @proxy_cache && @proxy_cache[:key] == key
+    return [@proxy_cache[:lines], @proxy_cache[:report] + "\nProxy: użyto pamięci bieżącej sesji. Po zmianie geometrii lub widoczności wybierz przelicz."]
+  end
+
+  candidates = {}
+  rects = roots.each_with_index.map do |r,i|
+    candidates[r[:path].map(&:persistent_id)] = i+1
+    bb = r[:bounds]
+    [bb.min.x.to_f,bb.min.y.to_f,bb.max.x.to_f,bb.max.y.to_f]
+  end
+  # Merge intersecting bounding rectangles, not the entire room. This
+  # keeps distant furniture independent and preserves local occlusion.
+  regions = []
+  rects.each do |rect|
+    merged = rect.dup
+    loop do
+      idx = regions.index { |r| r[0] <= merged[2]+requested && r[2] >= merged[0]-requested &&
+                                 r[1] <= merged[3]+requested && r[3] >= merged[1]-requested }
+      break unless idx
+      r = regions.delete_at(idx)
+      merged = [[r[0],merged[0]].min,[r[1],merged[1]].min,
+                [r[2],merged[2]].max,[r[3],merged[3]].max]
+    end
+    regions << merged
+  end
+  # Reserve a coarse budget for every region before improving any one region.
+  regions.sort_by! { |r| (r[2]-r[0])*(r[3]-r[1]) }
+  rays = 0
+  hits = 0
+  deadline = Process.clock_gettime(Process::CLOCK_MONOTONIC)+12.0
+  down = Geom::Vector3d.new(0,0,-1)
+  sample = lambda do |x,y|
+    if rays >= 9000 || (rays % 16 == 0 && Process.clock_gettime(Process::CLOCK_MONOTONIC) > deadline)
+      throw :proxy_budget, false
+    end
+    rays += 1
+    hit = model.raytest([Geom::Point3d.new(x,y,z-0.1.mm),down],true)
+    next [0,nil] unless hit
+    point,path = hit
+    next [0,nil] unless path && point.z.to_f <= z
+    ids = []
+    label = nil
+    path.each do |e|
+      break unless e.is_a?(Sketchup::Group) || e.is_a?(Sketchup::ComponentInstance)
+      ids << e.persistent_id
+      label = candidates[ids]
+      break if label
+    end
+    next [0,nil] unless label
+    hits += 1
+    [label,point.z.to_f]
+  end
+
+  completed = []
+  per_region = [[1800.0/regions.length, 160].max, 900].min
+  regions.each do |r|
+    width,height = r[2]-r[0],r[3]-r[1]
+    step = [requested, width/70.0, height/70.0, Math.sqrt(width*height/per_region)].max
+    x0,y0 = r[0]-step,r[1]-step
+    w,h = (width/step).ceil+3,(height/step).ceil+3
+    cells = Array.new(w*h)
+    ok = catch(:proxy_budget) do
+      (0...h).each do |iy|
+        (0...w).each do |ix|
+          cells[iy*w+ix] = sample.call(x0+(ix+0.5)*step,y0+(iy+0.5)*step)
+        end
+      end
+      true
+    end
+    break unless ok
+    completed << {x:x0,y:y0,w:w,h:h,step:step,cells:cells}
+  end
+
+  # Refine the external contours and large depth discontinuities. Adjacent
+  # samples of the same component can belong to distinct visible surfaces.
+  jump = 45.0/25.4
+  different = lambda do |a,b|
+    a[0] != b[0] || (a[0] != 0 && a[1] && b[1] && (a[1]-b[1]).abs >= jump)
+  end
+  3.times do
+    changed = false
+    completed.each do |g|
+      w,h,step,cells = g.values_at(:w,:h,:step,:cells)
+      next if step <= requested*1.25 || w*2 > 500 || h*2 > 500
+      edge = Array.new(w*h,false)
+      (0...h).each do |iy|
+        (0...w).each do |ix|
+          id = iy*w+ix
+          [[ix-1,iy],[ix+1,iy],[ix,iy-1],[ix,iy+1]].each do |nx,ny|
+            other = nx >= 0 && ny >= 0 && nx < w && ny < h ? cells[ny*w+nx] : [0,nil]
+            edge[id] = true if different.call(cells[id],other)
+          end
+        end
+      end
+      need = edge.count(true)*4
+      next if need.zero? || rays+need > 9000
+      fw,fh,fs = w*2,h*2,step/2.0
+      fine = Array.new(fw*fh)
+      ok = catch(:proxy_budget) do
+        (0...fh).each do |iy|
+          (0...fw).each do |ix|
+            parent = (iy/2)*w+ix/2
+            fine[iy*fw+ix] = edge[parent] ? sample.call(g[:x]+(ix+0.5)*fs,g[:y]+(iy+0.5)*fs) : cells[parent]
+          end
+        end
+        true
+      end
+      break unless ok
+      g.update(w:fw,h:fh,step:fs,cells:fine)
+      changed = true
+    end
+    break unless changed && rays < 9000 && Process.clock_gettime(Process::CLOCK_MONOTONIC) < deadline
+  end
+
+  outlines = []
+  internal_count = 0
+  completed.each do |g|
+    w,h,step,cells = g.values_at(:w,:h,:step,:cells)
+    # Label connected visible patches, splitting only on depth jumps.
+    # This avoids drawing arbitrary horizontal elevation bands on slopes.
+    labels = Array.new(w*h,0)
+    next_label = 0
+    cells.each_index do |i|
+      next if cells[i][0] == 0 || labels[i] != 0
+      next_label += 1
+      labels[i] = next_label
+      queue = [i]
+      cursor = 0
+      while cursor < queue.length
+        p = queue[cursor]
+        cursor += 1
+        x,y = p%w,p/w
+        [[x-1,y],[x+1,y],[x,y-1],[x,y+1]].each do |nx,ny|
+          next if nx < 0 || ny < 0 || nx >= w || ny >= h
+          q = ny*w+nx
+          next if labels[q] != 0 || different.call(cells[p],cells[q])
+          labels[q] = next_label
+          queue << q
+        end
+      end
+      # Tiny disconnected height patches tend to be tessellation artifacts.
+      if queue.length < 3
+        queue.each { |q| labels[q] = -1 }
+      end
+    end
+    labels.each_index { |i| labels[i] = 0 if labels[i] < 0 }
+    internal_count += next_label
+    grid_boundaries(labels,w,h).each do |chain|
+      pts = chain.map { |v| [v%(w+1),v/(w+1)] }
+      simplify_grid(pts,0.65).each_cons(2) do |p,q|
+        next if p == q
+        outlines << [Geom::Point3d.new(g[:x]+p[0]*step,g[:y]+p[1]*step,z),
+                     Geom::Point3d.new(g[:x]+q[0]*step,g[:y]+q[1]*step,z)]
+      end
+    end
+  end
+  elapsed = Process.clock_gettime(Process::CLOCK_MONOTONIC)-started
+  resolution = completed.map { |g| (g[:step]*25.4).round(1) }.sort
+  report = "Metoda: proxy lokalne (eksperymentalna)\nKandydaci: #{roots.length} | regiony: #{completed.length}/#{regions.length}\nPromienie: #{rays} | trafienia w wyposażenie: #{hits}\nKroki siatki regionów: #{resolution.join(', ')} mm\nWykryte obszary wysokości: #{internal_count}\nOdcinki proxy: #{outlines.length}\nCzas proxy: #{elapsed.round(3)} s"
+  report += "\nNie ukończono wszystkich regionów – wynik częściowy." if completed.length < regions.length
+  @proxy_cache = {key:key,lines:outlines,report:report} if completed.length == regions.length && !outlines.empty?
+  [outlines,report]
+rescue RuntimeError => e
+  raise unless e.message.start_with?('Limit wyposażenia:')
+  [[],e.message]
 end
