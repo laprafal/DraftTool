@@ -1,3 +1,5 @@
+> **Rozwój wstrzymany (06.12.2026).** Eksperymenty i wyniki zapisano na [archive/drafttool-2d-experiments](https://github.com/laprafal/DraftTool/tree/archive/drafttool-2d-experiments). Następny etap: reprezentacje techniczne w CabinetTool. Kod poniżej pozostaje dostępny jako archiwalna dokumentacja.
+
 # DraftTool — dokumentacja techniczna (0.0.24-dev)
 
 SketchUp 2026 / Windows. Wersja rozwojowa.
