@@ -14,6 +14,10 @@ module Laprafal
     def register(runtime)
       @runtime = runtime
       if @registered
+        unless @optimize_2d_registered
+          UI.menu('Extensions').add_item('DraftTool – Optymalizacja 2D') { execute(:optimize_2d) }
+          @optimize_2d_registered = true
+        end
         unless @publish_registered
           # A legacy menu has no saved handle. Keep publishing available
           # immediately; after restart it is inside the DraftTool submenu.
@@ -26,6 +30,8 @@ module Laprafal
       menu.add_item('Generuj rzut wektorowy') { execute(:run_vector) }
       menu.add_item('Przekrój techniczny') { execute(:run_section) }
       menu.add_item('Publikuj dokumentację') { execute(:run_publish) }
+      menu.add_item('Optymalizacja 2D') { execute(:optimize_2d) }
+      @optimize_2d_registered = true
       @publish_registered = true
       menu.add_separator
       tools = menu.add_submenu('Narzędzia pomocnicze')
