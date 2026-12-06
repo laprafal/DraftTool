@@ -1,7 +1,7 @@
 # frozen_string_literal: true
 
 def self.version
-  '0.0.29-dev'
+  '0.0.30-dev'
 end
 
 def self.preview?(entity)
@@ -112,7 +112,7 @@ rescue StandardError, ScriptError => e
 end
 
 # Evaluate implementation in the same reloadable runtime namespace.
-['section.rb','vector.rb','documentation.rb','publish.rb'].each do |name|
+['section.rb','vector.rb','documentation.rb','publish.rb','optimize_2d.rb'].each do |name|
   path = File.join(File.dirname(__FILE__),name)
   module_eval(File.read(path,encoding: 'UTF-8'),path,1)
 end
